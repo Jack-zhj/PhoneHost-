@@ -1,5 +1,7 @@
 # 手机主机管家（Phone Host）
 
+[![GitHub](https://img.shields.io/badge/GitHub-Jack--zhj%2FPhoneHost--blue)](https://github.com/Jack-zhj/PhoneHost-)
+
 把旧手机变成可用的“电脑外设”，双向共享屏幕：
 
 - **电脑控制手机**：scrcpy 投屏 + 键鼠操作（USB / Wi-Fi）
