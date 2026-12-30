@@ -8,9 +8,31 @@
 - **手机控制电脑**：手机浏览器扫码，或安装 Android App 经 **Wi-Fi / 蓝牙** 直连，实时查看并触控电脑桌面
 - **远程控制（公网）**：双方只要能上网（不同 Wi-Fi、4G/5G 均可）就能控制，桌面端一键开公网隧道并给出带访问令牌的 https 地址
 
-> 当前版本 **v0.6.1**（App v1.4.0）：换电脑不再连不上 —— 修复两台典型问题：**① 换电脑后手机 App 搜不到/连不上新电脑蓝牙**（桌面端强制开启并保持蓝牙可被发现、日志给出本机蓝牙名与 MAC、Win11「蓝牙设备发现=高级」指引；App 搜索时暂停对旧电脑的自动连接/重连、支持在地址栏直接输入电脑蓝牙地址 `AA:BB:CC:DD:EE:FF` 直连）；**② 在其他电脑上公网隧道一直不成功**（重写 `remote_tunnel.py`：独立读线程彻底修掉阻塞读卡死、忽略目标机 `~/.ssh/config`、禁用密码/交互提示、自动生成专用密钥、内置 `ssh.exe`/`ssh-keygen.exe` 随 exe 分发、修正 pinggy 真实域名、443 兜底重试）。
+> 当前版本 **v0.6.2**（App v1.4.0）：**① 天翼云电脑等精简环境不再弹 DLL 错误**（纯 Python 生成 OpenSSH ed25519 私钥、随包附带配套 `libcrypto.dll`、ssh 启动前验证可运行、检测到 DLL 冲突自动换候选或禁用 ssh 改走 cloudflared、全局 `SetErrorMode` 抑制系统模态框）；**② 公网连接后手机画面实时更新**（检测到公网隧道客户端自动切换低带宽清晰档：1280px WebP + 增量补丁 + 页面 ack 1 帧在途流控，上行触控与下行画面不再互相拖死）。
 >
-> v0.6.0 基础能力保留：**远程访问（公网）** —— 电脑自动建立公网隧道（serveo.net SSH 反向隧道，自动回退 pinggy / localhost.run / 内置 cloudflared），生成带随机访问令牌的 https 地址；手机在任意网络（Wi-Fi / 4G / 5G）打开该地址（或 App 里粘贴该地址）即可控制电脑。访问令牌保护：公网请求无令牌一律 403，局域网 / USB / 蓝牙直连保持免密。
+> v0.6.1 已修复：换电脑后手机 App 搜不到/连不上新电脑蓝牙；其他电脑公网隧道一直不成功。v0.6.0 基础能力保留：**远程访问（公网）** —— 电脑自动建立公网隧道（serveo.net SSH 反向隧道，自动回退 pinggy / localhost.run / 内置 cloudflared），生成带随机访问令牌的 https 地址；手机在任意网络（Wi-Fi / 4G / 5G）打开该地址（或 App 里粘贴该地址）即可控制电脑。访问令牌保护：公网请求无令牌一律 403，局域网 / USB / 蓝牙直连保持免密。
+
+### v0.6.2 · 云电脑 DLL 冲突修复 + 公网隧道画面实时更新
+
+**① 天翼云电脑上运行报错「无法定位程序输入点 EVP_MD_CTX_new 于动态链接库 …」**
+
+- **根因**：随包的 `ssh.exe` / `ssh-keygen.exe` 依赖 `libcrypto.dll`，云电脑系统里存在同名但不兼容的 `libcrypto.dll`（被 Windows 加载器优先加载），导致进程加载即弹模态框崩溃；旧实现建隧道前还会先启动 `ssh-keygen.exe` 生成密钥，直接把用户卡在弹框上
+- **修复**：
+  - **纯 Python 生成 OpenSSH ed25519 私钥**（`_write_openssh_ed25519`）：按 ed25519 标准从 32 字节随机 seed 推导公钥并按 `openssh-key-v1` 格式写出，不启动 `ssh-keygen.exe`；生成的密钥经 `ssh-keygen -y` 校验公钥一致、serveo 登录 4s 成功
+  - **随包附带配套 `libcrypto.dll`**（`vendor/ssh/libcrypto.dll`，与随包 OpenSSH 9.5p1 同版本），与 `ssh.exe` 同目录加载，抵消系统同名 DLL 抢占
+  - **`_find_ssh` 先验证候选可运行**（`ssh -V`，含 ssh-keygen 的 usage 判断），支持 `exclude` 黑名单；`_run` 中若某 ssh 秒退且返回码属 `0xC0000135/0xC0000139/0xC000007B/0xC0000142` 或输出含「无法定位程序输入点 / entry point / ordinal」，自动标记为坏 exe，换下一个候选 ssh，没有候选则禁用 ssh 改走 cloudflared
+  - **入口 `main.py` 与隧道启动前调用 `SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX)`**：子进程加载失败只返回错误码，不再弹系统模态框卡死主程序
+
+**② 公网连接后手机能操作电脑、电脑界面在变，但手机画面不更新**
+
+- **根因**：匿名隧道（serveo）下行实测仅约 17KB/s，而服务端仍按局域网模式 10fps × 67KB JPEG 猛推，旧帧全部积压在 ssh 通道里，手机端永远在等很久之前的帧；`transport.get_write_buffer_size()` 在 ssh 管道积压时只显示 ~125KB，无法反映真实排队
+- **修复（`app/core/reverse_server.py`）**：
+  - 服务端通过 `_via_public_proxy(req)` 识别公网隧道客户端（`_tunnel_clients`），自动切换**低带宽清晰档**：`1280px WebP（q=55）+ PHU1 增量补丁`，4fps 上限，单帧 ≤48KB、补丁 ≤24KB，并取消该档下叠加的令牌桶
+  - **页面 ack 流控**：页面每画完一包回 `{type:'ack'}`，服务端维护 `_inflight`，在途 ≥1 时等待，超时 3s 放行并丢弃旧帧；6s 从未收到 ack（旧缓存页面）则加入 `_no_ack` 跳过门控、仅走 22KB/s 字节预算兜底
+  - 隧道客户端首次连接即 `_recalc_width()` + `wake_frame()`；触控输入加入 `_burst` 立即补帧，操作反馈更跟手
+  - 实测（serveo + ack 模拟页面）：首帧 30KB/1.4s 到达，随后补丁 0.58~1.5KB、间隔约 1.35s 稳定刷新；无 ack 旧页面 20s 收到 4 帧
+
+### v0.6.1 · 换电脑后的蓝牙与公网隧道修复
 
 ### v0.6.1 · 换电脑后的蓝牙与公网隧道修复
 
@@ -251,7 +273,7 @@ android/
   手机控制电脑.apk     # 构建产物
 vendor/scrcpy/        # 内置 scrcpy 3.3.3 (Windows x64)
 vendor/cloudflared/   # 内置 cloudflared 2026.12.2 (远程访问兜底隧道)
-vendor/ssh/           # 内置 OpenSSH 9.5p1 ssh.exe / ssh-keygen.exe（公网隧道用，目标机没装 ssh 也能用）
+vendor/ssh/           # 内置 OpenSSH 9.5p1 ssh.exe / ssh-keygen.exe / libcrypto.dll（公网隧道用，目标机没装 ssh 也能用）
 main.py               # 入口
 dist/手机主机管家.exe  # 打包产物
 ```
@@ -263,6 +285,7 @@ dist/手机主机管家.exe  # 打包产物
 - 手机控制电脑：Python 线程内 asyncio + `websockets 17`；同端口 `GET /` 返回内嵌 HTML，`/ws` 推送二进制 JPEG 帧并接收 JSON 触控消息；抓屏 GDI `BitBlt`（top-down DIB），输入 `SendInput`（含 `KEYEVENTF_UNICODE` 中文、`KEYEVENTF_EXTENDEDKEY` 扩展键）
 - 蓝牙：Windows Winsock `AF_BTH` / `BTPROTO_RFCOMM` 监听通道 4~15（需 `BLUETOOTH_FIND_RADIO_PARAMS` 结构体 + MAC 倒序为 MSB 顺序才能 bind）；手机端先试标准 SPP UUID、自定义 UUID，再反射 `createRfcommSocket(ch)` 通道 4~15。桌面端启动时强制开启并 20s 守护蓝牙可发现状态（`BluetoothEnableIncomingConnections` → `BluetoothEnableDiscovery` → `BluetoothIsDiscoverable` 校验）
 - 蓝牙隧道帧格式（单字节类型 + 4 字节大端长度 + 载荷）：`H` 握手 / `O` OPEN(cid+端口) / `D` DATA(cid+字节) / `C` CLOSE(cid)；电脑端按 cid 建到 `127.0.0.1:8765` 的 TCP 连接并双向转发
-- 远程访问（公网）：`remote_tunnel.py` 起 `ssh -tt -F NUL -R 80:127.0.0.1:<端口>` 反向隧道（serveo.net → pinggy.io → localhost.run，serveo 443 兜底，最后用内置 cloudflared），独立读线程从输出解析 `https://…` 公网地址；内置 `vendor/ssh/ssh.exe`、`ssh-keygen.exe`（`_MEIPASS/ssh/`），首次自动生成专用 `tunnel_ed25519` 密钥；`ReverseServer.access_token` 校验公网代理请求（`X-Forwarded-For`/`CF-Connecting-Ip` 等）的 `?k=` 令牌，缺失即 HTTP 403 / WS 1008；页面 JS 从 URL 取 `k` 存 sessionStorage 并拼到 `wss://…/ws?k=`
+- 远程访问（公网）：`remote_tunnel.py` 起 `ssh -tt -F NUL -R 80:127.0.0.1:<端口>` 反向隧道（serveo.net → pinggy.io → localhost.run，serveo 443 兜底，最后用内置 cloudflared），独立读线程从输出解析 `https://…` 公网地址；内置 `vendor/ssh/ssh.exe`、`ssh-keygen.exe`、`libcrypto.dll`（`_MEIPASS/ssh/`），首次自动用**纯 Python** 生成专用 `tunnel_ed25519` 密钥（不依赖 ssh-keygen.exe，规避云电脑 DLL 冲突）；`_find_ssh` 先跑 `ssh -V` 验证候选可用，坏 ssh 自动换候选 / 退 cloudflared；`main.py` 与隧道启动前 `SetErrorMode` 抑制加载失败模态框；`ReverseServer.access_token` 校验公网代理请求（`X-Forwarded-For`/`CF-Connecting-Ip` 等）的 `?k=` 令牌，缺失即 HTTP 403 / WS 1008；页面 JS 从 URL 取 `k` 存 sessionStorage 并拼到 `wss://…/ws?k=`
+- 公网隧道流控：识别隧道客户端后自动切低带宽档（1280px WebP q55 + PHU1 增量补丁、4fps、单帧 ≤48KB），页面每画完一帧回 `ack`，服务端 1 帧在途窗口 + 3s 超时丢旧帧，6s 无 ack 的旧缓存页面自动降级为 22KB/s 字节预算，避免 ssh 通道积压导致「能操作但画面不动」
 - 打包版在 150% DPI 屏幕下按可用区域缩放窗口，内容区可滚动
 - **Win11 蓝牙可发现性**：设置 → 蓝牙和其他设备 → 设备 → 「蓝牙设备发现」默认「默认」会隐藏非常见设备，需改为「**高级**」（对应 `HKCU\Software\Microsoft\Windows\CurrentVersion\Bluetooth\AdvancedDiscoveryMode=1`）；同时确认「更多蓝牙设置 → 允许蓝牙设备查找此电脑」已勾选

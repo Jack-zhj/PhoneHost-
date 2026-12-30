@@ -29,10 +29,13 @@
 """
 from __future__ import annotations
 
+import base64
+import hashlib
 import os
 import re
 import secrets
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -71,13 +74,61 @@ _CF_URL_RE = re.compile(r"https://[a-z0-9\-]+\.trycloudflare\.com")
 
 _CREATE_NO_WINDOW = 0x08000000
 
+# Windows 加载器在 exe 依赖缺失/入口点缺失时会弹「无法定位程序输入点…」模态框并卡住进程；
+# 调用方（PyInstaller 打包的 GUI 程序）设置 SEM_FAILCRITICALERRORS 可让子进程直接返回错误码。
+_HARD_ERROR_FLAGS = 0x0001 | 0x0002   # SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX
+_BAD_RETCODES = {0xC0000135, 0xC0000139, 0xC000007B, 0xC0000142}   # DLL 缺失 / 入口点缺失 / 无效映像 / DLL 初始化失败
 
-def _find_ssh() -> Optional[str]:
-    """定位 ssh 客户端：优先随 exe 打包的副本，其次系统 OpenSSH，最后 Git 附带。"""
+
+def _no_error_dialogs():
+    """让子进程（ssh.exe 等）加载失败时直接返回错误码，不弹系统模态框。"""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.kernel32.SetErrorMode(_HARD_ERROR_FLAGS)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+_DLL_ERR_KEYS = (
+    "无法定位程序输入点",
+    "procedure entry point",
+    "entry point",
+    "ordinal",
+    "无法找到入口",
+    "找不到指定的模块",
+    "libcrypto",
+    "0xc0000139",
+    "0xc0000135",
+    "0xc0000142",
+    "0xc000007b",
+)
+
+
+def _looks_like_dll_error(text: str) -> bool:
+    """判断输出是否是 Windows 加载器报的 DLL / 入口点错误（多种编码都试一下）。"""
+    if not text:
+        return False
+    low = text.lower()
+    return any(k in low for k in _DLL_ERR_KEYS)
+
+
+def _find_ssh(exclude=None) -> Optional[str]:
+    """定位 ssh 客户端：优先随 exe 打包的副本，其次系统 OpenSSH，最后 Git 附带。
+
+    会先验证候选确实能运行（云电脑上系统里存在不兼容的 libcrypto.dll 时，ssh.exe 也可能
+    被同名 DLL 抢加载而报「无法定位程序输入点」）；随包的 ssh 目录里已附带配套 libcrypto.dll。
+    exclude 里的路径视为已损坏，不再返回。
+    """
+    ex = {os.path.normcase(os.path.abspath(p)) for p in (exclude or ())}
     cands: List[str] = []
     base = getattr(sys, "_MEIPASS", None)
     if base:
         cands.append(os.path.join(base, "ssh", "ssh.exe"))
+    here = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    cands.append(os.path.join(here, "vendor", "ssh", "ssh.exe"))
     if os.name == "nt":
         cands += [
             os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "OpenSSH", "ssh.exe"),
@@ -88,7 +139,11 @@ def _find_ssh() -> Optional[str]:
     if w:
         cands.append(w)
     for c in cands:
-        if c and os.path.isfile(c):
+        if not c or not os.path.isfile(c):
+            continue
+        if os.path.normcase(os.path.abspath(c)) in ex:
+            continue
+        if _ssh_runs(c):
             return c
     return None
 
@@ -99,6 +154,8 @@ def _find_ssh_keygen() -> Optional[str]:
     base = getattr(sys, "_MEIPASS", None)
     if base:
         cands.append(os.path.join(base, "ssh", "ssh-keygen.exe"))
+    here = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    cands.append(os.path.join(here, "vendor", "ssh", "ssh-keygen.exe"))
     if os.name == "nt":
         cands += [
             os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "OpenSSH", "ssh-keygen.exe"),
@@ -132,6 +189,125 @@ def _find_cloudflared() -> Optional[str]:
     return None
 
 
+# ---------------------------------------------------------------------------
+# 纯 Python 生成 OpenSSH ed25519 私钥
+#
+# 云电脑 / 精简系统上调用随包的 ssh-keygen.exe 会报「无法定位程序输入点 EVP_MD_CTX_new
+# 于动态链接库 ...\ssh-keygen.exe 上」——这是因为 OpenSSH 依赖 libcrypto.dll，而系统里
+# 存在不兼容的同名 DLL 被抢先加载。用纯 Python 生成私钥后完全不需要 ssh-keygen.exe：
+# 只依赖 ssh.exe 本身（能连上就能用）。
+# ---------------------------------------------------------------------------
+
+_ED_P = 2 ** 255 - 19
+_ED_D = (-121665 * pow(121666, _ED_P - 2, _ED_P)) % _ED_P
+_ED_I = pow(2, (_ED_P - 1) // 4, _ED_P)
+
+
+def _ed_xrecover(y: int) -> int:
+    xx = ((y * y - 1) * pow(_ED_D * y * y + 1, _ED_P - 2, _ED_P)) % _ED_P
+    x = pow(xx, (_ED_P + 3) // 8, _ED_P)
+    if (x * x - xx) % _ED_P:
+        x = (x * _ED_I) % _ED_P
+    if x & 1:
+        x = _ED_P - x
+    return x
+
+
+_ED_BY = (4 * pow(5, _ED_P - 2, _ED_P)) % _ED_P
+_ED_B = (_ed_xrecover(_ED_BY), _ED_BY)
+
+
+def _ed_add(p, q):
+    x1, y1 = p
+    x2, y2 = q
+    t = (_ED_D * x1 * x2 * y1 * y2) % _ED_P
+    return (((x1 * y2 + x2 * y1) * pow(1 + t, _ED_P - 2, _ED_P)) % _ED_P,
+            ((y1 * y2 + x1 * x2) * pow(1 - t, _ED_P - 2, _ED_P)) % _ED_P)
+
+
+def _ed_mul(p, e: int):
+    r = (0, 1)
+    while e:
+        if e & 1:
+            r = _ed_add(r, p)
+        p = _ed_add(p, p)
+        e >>= 1
+    return r
+
+
+def _ed_pubkey(seed: bytes) -> bytes:
+    """从 32 字节私钥种子推出 32 字节公钥（ed25519 标准算法）。"""
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    x, y = _ed_mul(_ED_B, a)
+    out = bytearray(y.to_bytes(32, "little"))
+    out[31] |= (x & 1) << 7
+    return bytes(out)
+
+
+def _write_openssh_ed25519(path: str, comment: str = "phonehost") -> bool:
+    """生成一个未加密的 OpenSSH ed25519 私钥文件（直接写盘，返回是否成功）。"""
+    try:
+        seed = secrets.token_bytes(32)
+        pub = _ed_pubkey(seed)
+        chk = int.from_bytes(secrets.token_bytes(4), "big")
+        pub_blob = struct.pack(">I", 11) + b"ssh-ed25519" + struct.pack(">I", 32) + pub
+        priv = (struct.pack(">II", chk, chk)
+                + struct.pack(">I", 11) + b"ssh-ed25519"
+                + struct.pack(">I", 32) + pub
+                + struct.pack(">I", 64) + seed + pub
+                + struct.pack(">I", len(comment)) + comment.encode("utf-8"))
+        pad = 8 - (len(priv) % 8)
+        if pad:
+            priv += bytes(range(1, pad + 1))
+        blob = (b"openssh-key-v1\0"
+                + struct.pack(">I", 4) + b"none"       # ciphername
+                + struct.pack(">I", 4) + b"none"       # kdfname
+                + struct.pack(">I", 0)                 # kdfoptions
+                + struct.pack(">I", 1)                 # number of keys
+                + struct.pack(">I", len(pub_blob)) + pub_blob
+                + struct.pack(">I", len(priv)) + priv)
+        b64 = base64.b64encode(blob).decode("ascii")
+        pem = ("-----BEGIN OPENSSH PRIVATE KEY-----\n"
+               + "\n".join(b64[i:i + 70] for i in range(0, len(b64), 70))
+               + "\n-----END OPENSSH PRIVATE KEY-----\n")
+        d = os.path.dirname(os.path.abspath(path))
+        if d:
+            os.makedirs(d, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="ascii", newline="\n") as f:
+            f.write(pem)
+        try:
+            os.replace(tmp, path)
+        except Exception:  # noqa: BLE001
+            with open(path, "w", encoding="ascii", newline="\n") as f:
+                f.write(pem)
+            try:
+                os.remove(tmp)
+            except Exception:  # noqa: BLE001
+                pass
+        return os.path.isfile(path) and os.path.getsize(path) > 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _ssh_runs(exe: str) -> bool:
+    """验证 ssh.exe 能正常运行（不被不兼容的 libcrypto.dll 等依赖搞挂）。"""
+    _no_error_dialogs()
+    try:
+        r = subprocess.run([exe, "-V"], capture_output=True, timeout=8,
+                           creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0)
+        out = ((r.stdout or b"") + (r.stderr or b"")).lower()
+        if r.returncode == 0 or b"openssh" in out:
+            return True
+        # ssh-keygen 不认 -V，会打印 unknown option / usage —— 能打印这些说明进程本身能跑起来
+        return b"unknown option" in out or b"usage" in out
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def find_cloudflared() -> Optional[str]:
     return _find_cloudflared()
 
@@ -159,6 +335,8 @@ class RemoteTunnel:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._key_path: str = ""
+        # 最近一次 _try_one 是否因 exe 自身无法加载（DLL 冲突 / 入口点缺失）而失败
+        self._exe_broken: bool = False
 
     # ------------------------------------------------------------------ 日志
     def _emit(self, text: str):
@@ -170,7 +348,12 @@ class RemoteTunnel:
 
     # ------------------------------------------------------------------ 专用 SSH 密钥
     def _ssh_key(self) -> str:
-        """准备一个专用 ed25519 密钥（放配置目录，不碰用户 ~/.ssh）。失败返回空串。"""
+        """准备一个专用 ed25519 密钥（放配置目录，不碰用户 ~/.ssh）。失败返回空串。
+
+        优先用纯 Python 生成（见 `_write_openssh_ed25519`）：云电脑 / 精简系统上
+        ssh-keygen.exe 可能因 libcrypto.dll 版本冲突直接弹「无法定位程序输入点」，
+        纯 Python 生成则完全不需要启动它。
+        """
         if self._key_path:
             return self._key_path
         try:
@@ -178,17 +361,30 @@ class RemoteTunnel:
 
             d = _config.config_dir()
             key = os.path.join(d, "tunnel_ed25519")
-            if not os.path.isfile(key):
+            ok = False
+            try:
+                if os.path.isfile(key) and os.path.getsize(key) > 0:
+                    with open(key, "r", encoding="ascii", errors="ignore") as f:
+                        ok = f.readline().strip() == "-----BEGIN OPENSSH PRIVATE KEY-----"
+            except Exception:  # noqa: BLE001
+                ok = False
+            if not ok:
+                ok = _write_openssh_ed25519(key)
+            if not ok:
+                # 纯 Python 生成失败时再退回 ssh-keygen（正常不会走到这里）
                 kg = _find_ssh_keygen()
-                if not kg:
-                    return ""
-                r = subprocess.run(
-                    [kg, "-t", "ed25519", "-N", "", "-f", key, "-q"],
-                    capture_output=True, timeout=15,
-                    creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0,
-                )
-                if r.returncode != 0 or not os.path.isfile(key):
-                    return ""
+                if kg and _ssh_runs(kg):
+                    try:
+                        r = subprocess.run(
+                            [kg, "-t", "ed25519", "-N", "", "-f", key, "-q"],
+                            capture_output=True, timeout=15,
+                            creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0,
+                        )
+                        ok = r.returncode == 0 and os.path.isfile(key)
+                    except Exception:  # noqa: BLE001
+                        ok = False
+            if not ok:
+                return ""
             self._key_path = key
             return key
         except Exception:  # noqa: BLE001
@@ -262,6 +458,7 @@ class RemoteTunnel:
     # ------------------------------------------------------------------ 隧道主循环
     def _run(self):
         try:
+            _no_error_dialogs()   # 防止坏掉的 ssh.exe 在云电脑上弹「无法定位程序输入点」系统模态框
             ssh = _find_ssh()
             cf = _find_cloudflared()
             attempts: List[Tuple[str, str, str, List[str], str]] = []
@@ -279,6 +476,7 @@ class RemoteTunnel:
                 return
 
             # 最多 3 轮；每轮里按顺序尝试各服务商，第一个成功拿到公网地址的就用
+            dead_ssh = set()     # 已被证明在本机无法运行的 ssh.exe（DLL 冲突 / 入口点缺失）
             for _round in range(3):
                 if self._stop.is_set():
                     break
@@ -286,9 +484,24 @@ class RemoteTunnel:
                 for kind, name, exe, args, pat in attempts:
                     if self._stop.is_set():
                         break
+                    if kind == "ssh" and exe in dead_ssh:
+                        continue
                     if self._try_one(kind, name, exe, args, pat):
                         used = (kind, name, exe, args, pat)
                         break
+                    # ssh.exe 进程秒退且输出「无法定位程序输入点 / entry point」类错误：
+                    # 这是系统里冲突的 libcrypto.dll 抢加载导致的（云电脑上常见），换下一个候选 ssh
+                    if kind == "ssh" and self._exe_broken:
+                        dead_ssh.add(exe)
+                        self._exe_broken = False
+                        nxt = _find_ssh(exclude=dead_ssh)
+                        if nxt is None:
+                            self._emit("## 当前 ssh.exe 无法运行（系统 DLL 冲突），改用其他隧道方案…")
+                        else:
+                            self._emit(f"## ssh.exe 无法运行（DLL 冲突），换用 {nxt}")
+                            for i, (k, n, e, a, p) in enumerate(attempts):
+                                if k == "ssh":
+                                    attempts[i] = (k, n, nxt, a, p)
                 if self._stop.is_set():
                     break
                 if used is None:
@@ -345,6 +558,9 @@ class RemoteTunnel:
         cmd = self._build_cmd(kind, exe, args)
         regex = re.compile(pat) if pat else _CF_URL_RE
         is_ssh = kind == "ssh"
+        self._exe_broken = False
+        _no_error_dialogs()
+        started = time.time()
         try:
             env = dict(os.environ)
             env.setdefault("TERM", "xterm")
@@ -359,6 +575,8 @@ class RemoteTunnel:
                 creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0,
             )
         except Exception as e:  # noqa: BLE001
+            if is_ssh and _looks_like_dll_error(str(e) + " " + repr(getattr(e, "winerror", ""))):
+                self._exe_broken = True
             self._emit(f"## {name} 启动失败：{e}")
             return False
         with self._lock:
@@ -423,12 +641,22 @@ class RemoteTunnel:
             return True
 
         # 失败/超时：清理进程（进程退出后读线程自然结束）
+        rc = proc.poll()
+        elapsed = time.time() - started
         self._kill_proc()
         try:
             th.join(timeout=0.6)
         except Exception:  # noqa: BLE001
             pass
         text = bytes(buf).decode("utf-8", errors="replace")
+        # 判定 ssh.exe 本身是否无法在本机加载：Windows 加载器在入口点缺失 / DLL 冲突时
+        # 返回 0xC0000139 等 NTSTATUS 退出码，且进程通常 1~2 秒内就退出
+        if is_ssh and elapsed < 8.0 and (
+            (rc is not None and (int(rc) & 0xFFFFFFFF) in _BAD_RETCODES)
+            or _looks_like_dll_error(text)
+        ):
+            self._exe_broken = True
+            self._emit(f"## ssh 客户端无法在本机运行（退出码 {rc}）：系统存在不兼容的动态链接库")
         hint = ""
         for line in text.splitlines():
             line = line.strip()

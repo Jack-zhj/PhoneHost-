@@ -8,7 +8,7 @@ from typing import Any, Dict
 
 APP_NAME = "PhoneHost"
 APP_TITLE = "手机主机管家"
-APP_VERSION = "0.6.1"
+APP_VERSION = "0.6.2"
 
 
 def config_dir() -> str:

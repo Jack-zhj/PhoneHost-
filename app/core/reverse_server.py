@@ -251,7 +251,9 @@ PAGE = r"""<!doctype html>
     if(!rxQueue.length){ rxBusy=false; return; }
     rxBusy=true;
     var buf=rxQueue.shift();
-    applyPacket(buf).then(function(){ pumpRx(); }, function(){ pumpRx(); });
+    // 应用（画完）这一包后立刻回 ack：公网隧道下服务端按 ack 控制「已发未确认」帧数（最多 1 帧），
+    // 只推最新画面，旧帧不会在隧道缓冲里积压（实测 serveo 下行只有 ~17KB/s）
+    applyPacket(buf).then(function(){ send({type:'ack'}); pumpRx(); }, function(){ send({type:'ack'}); pumpRx(); });
   }
   function mimeOf(u8){
     if(u8.length>=4&&u8[0]===82&&u8[1]===73&&u8[2]===70&&u8[3]===70) return 'image/webp';
@@ -712,6 +714,23 @@ class ReverseServer:
         self._last_frames: Dict[object, bytes] = {}   # 非蓝牙档：最近一次整帧
         self._last_ref: Dict[object, Image.Image] = {}  # 蓝牙档：客户端已显示的画面（用于差分）
         self._burst: Set = set()     # 刚收到输入、允许立刻补发一帧的客户端
+        # 公网隧道客户端（经 serveo / pinggy / cloudflared 等转发）：
+        # 实测 serveo 下行只有 ~17KB/s，如果还按局域网 10fps × 67KB 猛推，ssh 通道缓冲里
+        # 会积压几分钟前的旧帧 —— 手机上看电脑界面操作了（输入上行很快），但画面永远停在旧帧。
+        # 处理：① 页面每画完一帧回 ack；② 服务端按 ack 限制在途帧数（超过 1 帧就先不抓新帧）；
+        #       ③ 公网客户端自动走低带宽清晰档（WebP 整帧 + 变化区域 PHU1 增量补丁 + 字节预算）。
+        self._tunnel_clients: Set = set()
+        self._inflight: Dict[object, int] = {}   # 已发送但尚未收到 ack 的帧数
+        self._inflight_at: Dict[object, float] = {}  # 在途帧的发送时间（超时兜底重启用）
+        self._ack_seen: Set = set()              # 回过 ack 的客户端
+        self._no_ack: Set = set()                # 一直不回 ack 的客户端（旧缓存页面）：跳过 ack 门控，仍走低带宽预算
+        self.tun_width = 1280
+        self.tun_quality = 55
+        self.tun_fps = 4
+        self.tun_bps = 22 * 1024
+        self.tun_max_frame = 48 * 1024
+        self.tun_patch_max = 24 * 1024
+        self._tun_q = float(self.tun_quality)
         # 公网访问令牌：仅当启用「远程访问（公网）」时设置。带公网隧道代理头的请求必须带 ?k=<token>，
         # 否则 403；局域网直连 / USB / 蓝牙（无代理头）保持原来的免密体验。
         self.access_token: str = ""
@@ -888,6 +907,17 @@ class ReverseServer:
             except Exception:  # noqa: BLE001
                 pass
             return
+        # 公网隧道客户端：serveo/pinggy/cloudflared 下行带宽很小（实测 serveo ~17KB/s），
+        # 自动切低带宽清晰档 + ack 窗口，避免旧帧在隧道里积压导致手机画面不更新
+        is_tunnel = bool(req is not None and self._via_public_proxy(req))
+        if is_tunnel:
+            self._tunnel_clients.add(websocket)
+            self._no_ack.discard(websocket)
+            self._inflight[websocket] = 0
+            self._inflight_at[websocket] = 0.0
+            self._emit(f"## 检测到公网隧道客户端：已切换低带宽清晰档（{self.tun_width}px WebP + 增量更新，ack 流控）")
+            self._recalc_width()
+            self.wake_frame()
         self._clients.add(websocket)
         self._notify_clients()
         if self._frame_wake is not None:
@@ -911,6 +941,11 @@ class ReverseServer:
             self._last_frames.pop(websocket, None)
             self._last_ref.pop(websocket, None)
             self._burst.discard(websocket)
+            self._tunnel_clients.discard(websocket)
+            self._inflight.pop(websocket, None)
+            self._inflight_at.pop(websocket, None)
+            self._ack_seen.discard(websocket)
+            self._no_ack.discard(websocket)
             self._recalc_width()
             if self._frame_wake is not None:
                 self._frame_wake.set()
@@ -965,46 +1000,70 @@ class ReverseServer:
 
     async def _send_loop(self, websocket):
         loop = asyncio.get_event_loop()
-        next_ok = 0.0        # 令牌桶：下一帧最早可发送的时间（蓝牙档用）
+        next_ok = 0.0        # 令牌桶：下一帧最早可发送的时间（低带宽档用）
         while True:
             t0 = time.time()
             try:
-                # 先看连接是否已被大量待发送数据堵住（蓝牙隧道带宽很小）：
+                # 先看连接是否已被大量待发送数据堵住（低带宽隧道带宽很小）：
                 # 堵住时本轮直接跳过抓屏/发送，绝不把旧帧排进队列——这是输入延迟十几秒的根源
                 backlog = self._send_backlog(websocket)
-                if backlog > self._max_backlog():
+                if backlog > self._max_backlog(websocket):
                     await asyncio.sleep(0.05)
                     continue
-                low = self._low_bw
+                tunnel = websocket in self._tunnel_clients
+                low = self._low_bw or tunnel
+                # 公网隧道客户端：页面每画完一帧会回 ack；在途帧（已发未确认）>0 时先不抓新帧，
+                # 否则 ssh 隧道下行只有 ~17KB/s，旧帧会在缓冲里越积越多，手机画面永远停在几分钟前
+                ack_gate = tunnel and (websocket not in self._no_ack)
+                if ack_gate and self._inflight.get(websocket, 0) >= 1:
+                    waited = time.time() - self._inflight_at.get(websocket, 0.0)
+                    if waited <= 3.0:
+                        await self._wait_next_frame(low, t0, 0.05)
+                        continue
+                    if websocket in self._ack_seen:
+                        # 见过 ack 但这次慢了（手机渲染慢/网络抖动）：最多等 3s，之后放行下一帧（丢旧帧）
+                        self._inflight[websocket] = 0
+                    elif waited > 6.0:
+                        # 6s 内从未回 ack：页面可能是旧的/被缓存 —— 不再门控，仅按字节预算限速
+                        self._no_ack.add(websocket)
+                        self._inflight[websocket] = 0
+                    else:
+                        await self._wait_next_frame(low, t0, 0.05)
+                        continue
+                # ack 门控生效时不再叠加令牌桶预算：ack 只在一帧完整到达并画完后才回来，
+                # 天然就是「按真实下行速度」的流控；只有无 ack 的客户端才用字节预算限速
+                use_budget = (not ack_gate)
                 if low:
-                    # 蓝牙清晰档：只抓图（不预编码整帧，省 CPU），先与客户端当前画面做差分
+                    bps = self.tun_bps if tunnel else self.bt_bps
+                    # 低带宽清晰档：只抓图（不预编码整帧，省 CPU），先与客户端当前画面做差分
                     img = await loop.run_in_executor(None, self._capture_image)
                     payload = None
                     if img is not None:
                         prev = self._last_ref.get(websocket)
                         if prev is None or prev.size != img.size:
                             # 首个客户端 / 分辨率变化：必须发整帧（WebP）
-                            payload = await loop.run_in_executor(None, self._encode_full, img)
+                            payload = await loop.run_in_executor(None, self._encode_full, img, tunnel)
                         else:
                             # 与上一帧比对：只编码变化的 64px 块，拼成 PHU1 补丁
-                            patch = await loop.run_in_executor(None, self._build_patch, prev, img)
+                            patch = await loop.run_in_executor(None, self._build_patch, prev, img, tunnel)
                             if patch is None:
                                 # 画面无变化：不发任何东西（省下全部带宽给输入）
-                                await self._wait_next_frame(low, t0)
+                                await self._wait_next_frame(low, t0, tun=tunnel)
                                 continue
                             if patch == b"__FULL__":
                                 # 变化太大（滚动/切窗）或补丁超预算：整帧重发 WebP
-                                payload = await loop.run_in_executor(None, self._encode_full, img)
+                                payload = await loop.run_in_executor(None, self._encode_full, img, tunnel)
                             else:
                                 payload = patch
                         # 带宽预算：按实测吞吐限速；用户刚操作过则立即出一包（不等预算）
                         now = time.time()
-                        if now < next_ok and not self._take_input_burst(websocket):
-                            await self._wait_next_frame(low, t0, min(next_ok - now, 0.25))
+                        if use_budget and now < next_ok and not self._take_input_burst(websocket):
+                            await self._wait_next_frame(low, t0, min(next_ok - now, 0.25), tun=tunnel)
                             continue
-                        next_ok = max(now, next_ok) + len(payload) / float(self.bt_bps)
+                        if use_budget:
+                            next_ok = max(now, next_ok) + len(payload) / float(bps)
                     if payload and img is not None:
-                        # 蓝牙档发送带超时：发不出去就丢掉这一包（下一包是最新的），避免阻塞输入
+                        # 低带宽档发送带超时：发不出去就丢掉这一包（下一包是最新的），避免阻塞输入
                         try:
                             await asyncio.wait_for(websocket.send(payload), timeout=2.0)
                         except asyncio.TimeoutError:
@@ -1016,10 +1075,13 @@ class ReverseServer:
                                 return
                             # 这包没发出去：清掉参考帧，下一轮改发整帧，避免客户端画面局部过期
                             self._last_ref.pop(websocket, None)
-                            await self._wait_next_frame(low, t0)
+                            await self._wait_next_frame(low, t0, tun=tunnel)
                             continue
                         # 发送成功后才更新参考帧（客户端画面已与 img 一致）
                         self._last_ref[websocket] = img
+                        if tunnel:
+                            self._inflight[websocket] = self._inflight.get(websocket, 0) + 1
+                            self._inflight_at[websocket] = time.time()
                         if self.on_frame_bytes:
                             try:
                                 self.on_frame_bytes(len(payload))
@@ -1034,7 +1096,7 @@ class ReverseServer:
                                 self.on_frame_bytes(len(frame))
                             except Exception:  # noqa: BLE001
                                 pass
-                await self._wait_next_frame(low, t0)
+                await self._wait_next_frame(low, t0, tun=tunnel)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001
@@ -1050,8 +1112,9 @@ class ReverseServer:
             pass
         return False
 
-    async def _wait_next_frame(self, low: bool, t0: float, at_most: float = None):
-        interval = 1.0 / (self.bt_fps if low else self.fps)
+    async def _wait_next_frame(self, low: bool, t0: float, at_most: float = None, tun: bool = False):
+        fps = (self.tun_fps if tun else self.bt_fps) if low else self.fps
+        interval = 1.0 / max(1, fps)
         remain = interval - (time.time() - t0)
         if at_most is not None:
             remain = min(remain, at_most)
@@ -1076,7 +1139,9 @@ class ReverseServer:
             pass
         return 0
 
-    def _max_backlog(self) -> int:
+    def _max_backlog(self, websocket=None) -> int:
+        if websocket is not None and websocket in self._tunnel_clients:
+            return 48 * 1024
         return 48 * 1024 if self._low_bw else 2 * 1024 * 1024
 
     def _capture_jpeg(self) -> bytes:
@@ -1096,30 +1161,30 @@ class ReverseServer:
             except Exception:  # noqa: BLE001
                 return None
 
-    def _encode_full(self, img) -> bytes:
-        """编码整帧 WebP（按当前基准画质）；超过 bt_max_frame 时自动降质重编码。"""
+    def _encode_full(self, img, tunnel: bool = False) -> bytes:
+        """编码整帧 WebP（按当前基准画质）；超过上限时自动降质重编码。"""
         try:
-            q = max(35, int(round(self._bt_q)))
+            base_q = self.tun_quality if tunnel else self.bt_quality
+            max_frame = self.tun_max_frame if tunnel else self.bt_max_frame
+            cur_q = self._tun_q if tunnel else self._bt_q
+            q = max(30, int(round(cur_q)))
             out = self._encode_webp(img, q)
-            while len(out) > self.bt_max_frame and q > 35:
-                q = max(35, q - 6)
+            while len(out) > max_frame and q > 30:
+                q = max(30, q - 6)
                 out = self._encode_webp(img, q)
-            if q < int(round(self._bt_q)):
-                self._bt_q = max(35.0, float(q))
-                cap = self._capturer
-                if cap is not None and self._low_bw:
-                    with self._capture_lock:
-                        cap.quality = int(round(self._bt_q))
-            elif len(out) < self.bt_max_frame * 0.5 and self._bt_q < self.bt_quality:
+            if q < int(round(cur_q)):
+                self._tun_q = max(30.0, float(q)) if tunnel else self._tun_q
+                self._bt_q = max(35.0, float(q)) if not tunnel else self._bt_q
+            elif len(out) < max_frame * 0.5 and cur_q < base_q:
                 # 整帧很小（画面简单）：画质逐步回升到基准
-                self._bt_q = min(float(self.bt_quality), self._bt_q + 1.0)
-                cap = self._capturer
-                if cap is not None and self._low_bw:
-                    with self._capture_lock:
-                        cap.quality = int(round(self._bt_q))
+                nq = min(float(base_q), cur_q + 1.0)
+                if tunnel:
+                    self._tun_q = nq
+                else:
+                    self._bt_q = nq
             return out
         except Exception:  # noqa: BLE001
-            return self._encode_webp(img, max(35, int(round(self._bt_q))))
+            return self._encode_webp(img, max(30, int(round(self._tun_q if tunnel else self._bt_q))))
 
     @staticmethod
     def _encode_webp(img, q: int) -> bytes:
@@ -1178,7 +1243,7 @@ class ReverseServer:
                 rects.append((x, y, x2, y2))
         return rects, total_area > tx * ty * 0.5
 
-    def _build_patch(self, prev: Image.Image, cur: Image.Image):
+    def _build_patch(self, prev: Image.Image, cur: Image.Image, tunnel: bool = False):
         """比较 prev/cur，返回：
         - None          : 画面没变，不需要发送
         - b"__FULL__"   : 变化太大 / 补丁超预算，应由调用方改发整帧 WebP
@@ -1192,7 +1257,9 @@ class ReverseServer:
             if too_big:
                 return b"__FULL__"
             w, h = cur.size
-            q = max(35, int(round(self._bt_q)))
+            cur_q = self._tun_q if tunnel else self._bt_q
+            q = max(30, int(round(cur_q)))
+            patch_max = self.tun_patch_max if tunnel else self.bt_patch_max
             blobs = []
             for (tx0, ty0, tx1, ty1) in rects:
                 x = tx0 * tile
@@ -1209,7 +1276,7 @@ class ReverseServer:
                     return b"__FULL__"
                 blobs.append((x, y, rw, rh, data))
             total = 6 + sum(12 + len(d) for *_rest, d in blobs)
-            if not blobs or total > self.bt_patch_max:
+            if not blobs or total > patch_max:
                 return b"__FULL__"
             out = bytearray(b"PHU1")
             out += struct.pack(">H", len(blobs))
@@ -1250,15 +1317,17 @@ class ReverseServer:
         if not cap:
             return
         low = self._low_bw
+        # 只有公网隧道客户端（没开蓝牙直连）时也走低带宽档的固定宽度，避免按手机物理分辨率放大到 1920px
+        only_tunnel = (not low) and bool(self._tunnel_clients)
         with self._capture_lock:
             try:
                 sw_, sh_ = cap.screen_size()
             except Exception:  # noqa: BLE001
                 sw_, sh_ = 1920, 1080
             aspect = (sw_ / float(sh_)) if sh_ else (16.0 / 9.0)
-            if low:
-                # 蓝牙清晰档：固定高清宽度（默认 1440px，WebP 整帧约 50KB），不再按手机物理分辨率放大到 1920px
-                target = min(self.bt_width, max(sw_, 320))
+            if low or only_tunnel:
+                # 蓝牙/公网清晰档：固定清晰宽度（WebP 整帧体积可控），不再按手机物理分辨率放大到 1920px
+                target = min(self.tun_width if only_tunnel else self.bt_width, max(sw_, 320))
             elif self.auto_width:
                 need = 0.0
                 for vw, vh, dpr, rot, fit in self._viewports.values():
@@ -1278,7 +1347,9 @@ class ReverseServer:
             cap.set_max_width(target)
         if target != old:
             if low:
-                self._emit(f"## 蓝牙清晰档：画面宽度 {target}px / WebP 质量 {self.bt_quality} / {self.bt_fps} fps / 变化区域增量更新")
+                self._emit(f"## 清晰档（低带宽）：画面宽度 {target}px / WebP 质量 {self.bt_quality} / {self.bt_fps} fps / 变化区域增量更新")
+            elif only_tunnel:
+                self._emit(f"## 公网隧道清晰档：画面宽度 {target}px / WebP 质量 {self.tun_quality} / 增量更新（按页面 ack 流控）")
             else:
                 self._emit(f"## 已按手机屏幕分辨率调整画面宽度：{target}px")
 
@@ -1291,6 +1362,16 @@ class ReverseServer:
         t = msg.get("type")
         if t == "viewport":
             self._on_viewport(ws, msg)
+            return
+        if t == "ack":
+            # 页面画完一帧后回 ack（公网隧道用 ack 窗口流控，避免隧道缓冲积压旧帧）
+            if ws is not None:
+                try:
+                    self._ack_seen.add(ws)
+                    self._inflight[ws] = 0
+                except Exception:  # noqa: BLE001
+                    pass
+                self.wake_frame()
             return
         inj = self._injector
         try:
@@ -1313,7 +1394,7 @@ class ReverseServer:
         except Exception:  # noqa: BLE001
             pass
         # 任何操作都立刻刷新一帧画面（不必等下一个刷新周期 / 字节预算），操作后马上能看到结果
-        if self._low_bw:
+        if self._low_bw or (ws is not None and ws in self._tunnel_clients):
             try:
                 if ws is not None:
                     self._burst.add(ws)
