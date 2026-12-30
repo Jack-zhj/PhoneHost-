@@ -10,11 +10,13 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import os
 import socket
 import struct
 import threading
 import time
-from typing import Dict, Optional, Set
+from collections import deque
+from typing import Deque, Dict, List, Optional, Set
 
 from PIL import Image, ImageChops
 
@@ -240,7 +242,13 @@ PAGE = r"""<!doctype html>
       if(ev.data.byteLength>=4){
         var u8=new Uint8Array(ev.data,0,4);
         var isPatch=(u8[0]===80&&u8[1]===72&&u8[2]===85&&u8[3]===49);
-        if(!isPatch){ rxQueue.length=0; }
+        if(!isPatch){
+          // 整帧会覆盖全屏：丢掉还没处理的旧补丁；但这些包已算「在途」，必须补发 ack，
+          // 否则服务端的 ack 计数永远对不上（门控要等 3s 超时才放行，操作会一顿一顿的）
+          var dropped=rxQueue.length;
+          rxQueue.length=0;
+          if(dropped>0){ send({type:'ack',n:dropped}); }
+        }
       }
       rxQueue.push(ev.data);
       if(!rxBusy) pumpRx();
@@ -724,13 +732,32 @@ class ReverseServer:
         self._inflight_at: Dict[object, float] = {}  # 在途帧的发送时间（超时兜底重启用）
         self._ack_seen: Set = set()              # 回过 ack 的客户端
         self._no_ack: Set = set()                # 一直不回 ack 的客户端（旧缓存页面）：跳过 ack 门控，仍走低带宽预算
-        self.tun_width = 1280
-        self.tun_quality = 55
-        self.tun_fps = 4
+        self.tun_width = 1000
+        self.tun_quality = 54
+        self.tun_fps = 3
         self.tun_bps = 22 * 1024
-        self.tun_max_frame = 48 * 1024
-        self.tun_patch_max = 24 * 1024
+        self.tun_max_frame = 28 * 1024
+        self.tun_patch_max = 16 * 1024
         self._tun_q = float(self.tun_quality)
+        # 隧道档自适应画质/分辨率：按页面 ack 测真实下行吞吐（EWMA），
+        # 带宽够就升清晰度、不够就降，避免固定的 1280px/q55 在慢隧道上每次都卡 1s+ 拖大操作延迟。
+        # 注意：小补丁（几百字节）的 bytes/rtt 主要反映「一次 ack 往返的固定延迟」，不是带宽，
+        # 所以另外用「同一时间窗内所有 ack 的总字节数 / 总耗时」估算吞吐，避免把快网误判成慢网。
+        self._tun_rtt: Dict[object, float] = {}     # 最近一次「发帧 → 收到 ack」的往返耗时（s）
+        self._tun_base_rtt: Dict[object, float] = {}  # 小包（补丁）的最小 RTT ≈ 网络+解码固定开销
+        self._tun_last_full: Dict[object, float] = {}  # 上一次发整帧的时间（定期重发整帧重新测带宽）
+        self._tun_bps_at: Dict[object, float] = {}  # 最近一次 ack 的实测吞吐（字节/秒，瞬时）
+        self._tun_bps_ew: Dict[object, float] = {}  # 下行吞吐 EWMA（字节/秒，用整帧样本更新）
+        self._tun_sent: Dict[object, Deque[tuple]] = {}  # ws -> deque[(发送时间, 字节数, 是否整帧)]
+        # 管道化在途队列：一帧的 ack 往返 RTT 实测 ~0.8s（serveo 公网），串行「发 1 帧等 1 个 ack」
+        # 会被 RTT 而不是带宽卡死（小补丁只有几百字节）。改成：补丁这类小包允许最多 4 帧在途，
+        # 整帧（大包、且覆盖全屏）仍只允许 1 帧在途（避免大帧堆积变回旧帧延迟）；
+        # 输入点击/拖动/按键触发 `_burst` 时可绕开窗口立刻补发一帧，不等 RTT。
+        self._tun_pipe_max = 4
+        self._tun_pipe_bytes = 24 * 1024     # 在途字节上限（补丁几百字节×4 不超）
+        self._tun_pending: Dict[object, Deque[tuple]] = {}  # ws -> 在途帧 (字节数, 是否整帧) 队列（FIFO 对应 ack 顺序）
+        self._tun_last_adjust: float = 0.0
+        self._frame_times: List[float] = []         # 最近 8s 的帧发送时间（算实际 fps / 吞吐给日志）
         # 公网访问令牌：仅当启用「远程访问（公网）」时设置。带公网隧道代理头的请求必须带 ?k=<token>，
         # 否则 403；局域网直连 / USB / 蓝牙（无代理头）保持原来的免密体验。
         self.access_token: str = ""
@@ -915,6 +942,8 @@ class ReverseServer:
             self._no_ack.discard(websocket)
             self._inflight[websocket] = 0
             self._inflight_at[websocket] = 0.0
+            self._tun_pending[websocket] = deque()
+            self._tun_sent[websocket] = deque()
             self._emit(f"## 检测到公网隧道客户端：已切换低带宽清晰档（{self.tun_width}px WebP + 增量更新，ack 流控）")
             self._recalc_width()
             self.wake_frame()
@@ -946,6 +975,13 @@ class ReverseServer:
             self._inflight_at.pop(websocket, None)
             self._ack_seen.discard(websocket)
             self._no_ack.discard(websocket)
+            self._tun_rtt.pop(websocket, None)
+            self._tun_base_rtt.pop(websocket, None)
+            self._tun_last_full.pop(websocket, None)
+            self._tun_bps_at.pop(websocket, None)
+            self._tun_bps_ew.pop(websocket, None)
+            self._tun_sent.pop(websocket, None)
+            self._tun_pending.pop(websocket, None)
             self._recalc_width()
             if self._frame_wake is not None:
                 self._frame_wake.set()
@@ -1012,23 +1048,40 @@ class ReverseServer:
                     continue
                 tunnel = websocket in self._tunnel_clients
                 low = self._low_bw or tunnel
-                # 公网隧道客户端：页面每画完一帧会回 ack；在途帧（已发未确认）>0 时先不抓新帧，
-                # 否则 ssh 隧道下行只有 ~17KB/s，旧帧会在缓冲里越积越多，手机画面永远停在几分钟前
+                # 公网隧道客户端：页面每画完一帧会回 ack；用「在途帧」窗口做流控：
+                #   · 整帧（大包）在途只允许 1 帧；补丁（小包）最多 2 帧在途（管道化，摊薄公网 RTT）
+                #   · 窗口满了就等 ack（ack 一到 wake_frame 立刻唤醒）；超时 3s 放行丢旧帧
                 ack_gate = tunnel and (websocket not in self._no_ack)
-                if ack_gate and self._inflight.get(websocket, 0) >= 1:
+                n_in = self._inflight.get(websocket, 0)
+                pend_q = self._tun_pending.get(websocket) or ()
+                pend_bytes = sum(b for b, _f in pend_q)
+                in_flight_full = any(f for _b, f in pend_q)
+                pipe_full = (n_in >= 1 and (in_flight_full or n_in >= self._tun_pipe_max
+                                            or pend_bytes > self._tun_pipe_bytes))
+                # 用户刚操作过（点击/拖动/按键）时绕开在途窗口：补丁只有几百字节，
+                # 多插一帧不会堵住隧道，却能让「点一下 → 画面反馈」少等一个完整 RTT（~0.3~0.8s）
+                if ack_gate and pipe_full and not self._take_input_burst(websocket):
                     waited = time.time() - self._inflight_at.get(websocket, 0.0)
                     if waited <= 3.0:
-                        await self._wait_next_frame(low, t0, 0.05)
+                        # ack 一到会被 wake_frame 唤醒，不必傻等满 0.05s
+                        await self._wait_next_frame(low, t0, 0.03, tun=tunnel)
                         continue
                     if websocket in self._ack_seen:
-                        # 见过 ack 但这次慢了（手机渲染慢/网络抖动）：最多等 3s，之后放行下一帧（丢旧帧）
+                        # 见过 ack 但这次慢了（手机渲染慢/网络抖动）：最多等 3s，之后丢弃在途、
+                        # 放行下一帧；参考帧清空，下一帧改发整帧，避免基于「没确认的旧画面」做补丁
                         self._inflight[websocket] = 0
+                        self._tun_pending[websocket] = deque()
+                        self._tun_sent[websocket] = deque()
+                        self._last_ref.pop(websocket, None)
                     elif waited > 6.0:
                         # 6s 内从未回 ack：页面可能是旧的/被缓存 —— 不再门控，仅按字节预算限速
                         self._no_ack.add(websocket)
                         self._inflight[websocket] = 0
+                        self._tun_pending[websocket] = deque()
+                        self._tun_sent[websocket] = deque()
+                        self._last_ref.pop(websocket, None)
                     else:
-                        await self._wait_next_frame(low, t0, 0.05)
+                        await self._wait_next_frame(low, t0, 0.03, tun=tunnel)
                         continue
                 # ack 门控生效时不再叠加令牌桶预算：ack 只在一帧完整到达并画完后才回来，
                 # 天然就是「按真实下行速度」的流控；只有无 ack 的客户端才用字节预算限速
@@ -1040,6 +1093,14 @@ class ReverseServer:
                     payload = None
                     if img is not None:
                         prev = self._last_ref.get(websocket)
+                        # 公网隧道下每隔 ~14s 主动重发一次整帧，重新测一次真实带宽（网络变好后能自动升档）；
+                        # 只有当前没有在途帧时才探，免得大帧堵住后面的补丁
+                        if (tunnel and prev is not None and ack_gate
+                                and time.time() - self._tun_last_full.get(websocket, 0.0) > 18.0
+                                and time.time() - self._tun_last_adjust > 8.0
+                                and self._inflight.get(websocket, 0) == 0):
+                            prev = None
+                            self._last_ref.pop(websocket, None)
                         if prev is None or prev.size != img.size:
                             # 首个客户端 / 分辨率变化：必须发整帧（WebP）
                             payload = await loop.run_in_executor(None, self._encode_full, img, tunnel)
@@ -1063,6 +1124,10 @@ class ReverseServer:
                         if use_budget:
                             next_ok = max(now, next_ok) + len(payload) / float(bps)
                     if payload and img is not None:
+                        # 发送前记下时间与大小（ack 回来后据此算 RTT 与实测吞吐）；
+                        # 只有发送成功才真正入队，避免发超时失败后在队列里留下过期项
+                        is_full = bool(payload[:4] != b"PHU1")
+                        t_send = time.time()
                         # 低带宽档发送带超时：发不出去就丢掉这一包（下一包是最新的），避免阻塞输入
                         try:
                             await asyncio.wait_for(websocket.send(payload), timeout=2.0)
@@ -1080,8 +1145,14 @@ class ReverseServer:
                         # 发送成功后才更新参考帧（客户端画面已与 img 一致）
                         self._last_ref[websocket] = img
                         if tunnel:
+                            self._tun_sent.setdefault(websocket, deque()).append((t_send, len(payload), is_full))
+                            if self._inflight.get(websocket, 0) == 0:
+                                # 记录最早一帧的发送时间（门控超时从「最早在途帧」算起）
+                                self._inflight_at[websocket] = t_send
                             self._inflight[websocket] = self._inflight.get(websocket, 0) + 1
-                            self._inflight_at[websocket] = time.time()
+                            self._tun_pending.setdefault(websocket, deque()).append((len(payload), is_full))
+                            if is_full:
+                                self._tun_last_full[websocket] = time.time()
                         if self.on_frame_bytes:
                             try:
                                 self.on_frame_bytes(len(payload))
@@ -1096,11 +1167,90 @@ class ReverseServer:
                                 self.on_frame_bytes(len(frame))
                             except Exception:  # noqa: BLE001
                                 pass
+                if ack_gate:
+                    # ack 门控下不再按 fps 节流：等 ack 本身就是节流（一帧画完才发下一帧）。
+                    # 旧代码还额外 sleep 满 1/fps 才检查 ack，等于每帧白等 0.25~0.5s → 点一下要顿一下；
+                    # 直接 continue，ack 一到（wake_frame）立刻抓新画面发出去，操作反馈最快。
+                    continue
                 await self._wait_next_frame(low, t0, tun=tunnel)
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001
                 await asyncio.sleep(0.2)
+
+    # ------------------------------------------------------------------ 隧道自适应画质
+    def _tun_on_ack(self, ws, now: float = None):
+        """收到页面 ack：弹出在途队首，并用「发送→ack」耗时估算真实下行吞吐。"""
+        now = time.time() if now is None else now
+        n_in = self._inflight.get(ws, 0)
+        self._inflight[ws] = max(0, n_in - 1)
+        if self._inflight[ws] == 0:
+            self._inflight_at[ws] = 0.0
+        self._ack_seen.add(ws)
+        q = self._tun_sent.get(ws)
+        if not q:
+            self._tun_pending.pop(ws, None)
+            return
+        sent = q.popleft()
+        pq = self._tun_pending.get(ws)
+        if pq:
+            pq.popleft()
+            if not pq:
+                self._tun_pending.pop(ws, None)
+        t_sent, nbytes, is_full = sent
+        rtt = max(0.01, now - t_sent)
+        self._tun_rtt[ws] = rtt
+        if not is_full and nbytes <= 4096:
+            # 小补丁的 ack 耗时基本就是「固定往返+解码渲染」开销，取最小值作基线
+            b = self._tun_base_rtt.get(ws)
+            self._tun_base_rtt[ws] = rtt if b is None else min(b, rtt)
+        # 吞吐估算只用「整帧」样本：补丁只有几百字节，bytes/rtt 完全被固定 RTT 主导，
+        # 用它算带宽会把正常网络误判成 1KB/s（之前确实发生过）。
+        # 整帧传输耗时 ≈ rtt - 基线RTT；拿不到基线时按 rtt 的 70% 估。
+        if is_full and nbytes >= 6 * 1024:
+            base = self._tun_base_rtt.get(ws) or (rtt * 0.3)
+            tx = max(0.15, rtt - base)
+            inst = (nbytes / tx) * 0.6   # 0.6 安全系数：rtt 只测到「首字节到 ack」，持续吞吐通常更低
+            old = self._tun_bps_ew.get(ws)
+            self._tun_bps_ew[ws] = inst if old is None else (old * 0.5 + inst * 0.5)
+            self._tun_bps_at[ws] = inst
+        self._frame_times.append(now)
+        if len(self._frame_times) > 64:
+            del self._frame_times[: len(self._frame_times) - 64]
+        self._tun_adjust(now)
+
+    def _tun_adjust(self, now: float = None):
+        """按实测吞吐调整隧道档位：带宽越小 → 画面越小，把「一帧往返」压下来。"""
+        now = time.time() if now is None else now
+        ew = [v for ws, v in self._tun_bps_ew.items() if ws in self._tunnel_clients]
+        if not ew:
+            return
+        if now - self._tun_last_adjust < 3.0:
+            return
+        bps = min(ew)                            # 取最慢的隧道客户端，保证所有人都跟手
+        self._tun_last_adjust = now
+        if bps < 12 * 1024:
+            # 很慢（<12KB/s）：整屏控制在 800px/约 18KB，一帧 ~1.5s 内画完
+            width, q, fps, maxf, maxp = 800, 46, 2, 20 * 1024, 12 * 1024
+        elif bps < 24 * 1024:
+            width, q, fps, maxf, maxp = 1000, 52, 3, 28 * 1024, 16 * 1024
+        elif bps < 48 * 1024:
+            width, q, fps, maxf, maxp = 1152, 56, 4, 36 * 1024, 20 * 1024
+        else:
+            # 上限 1280px：更大的整帧会长时间占住隧道，反而把操作反馈拖慢
+            width, q, fps, maxf, maxp = 1280, 60, 4, 44 * 1024, 24 * 1024
+        changed = (width, q, fps, maxf, maxp) != (
+            self.tun_width, self.tun_quality, self.tun_fps, self.tun_max_frame, self.tun_patch_max)
+        if not changed:
+            return
+        self.tun_width = width
+        self.tun_quality = q
+        self._tun_q = float(q)                   # 重新以新基准起步（之前可能被降过）
+        self.tun_fps = fps
+        self.tun_max_frame = maxf
+        self.tun_patch_max = maxp
+        self._recalc_width()
+        self._emit(f"## 公网隧道实测下行约 {bps / 1024:.0f} KB/s：画面 {width}px / 质量 {q} / {fps} fps（按带宽自适应，让一帧尽快画完、操作不拖沓）")
 
     def _take_input_burst(self, websocket) -> bool:
         """用户刚点了/拖了/按了键：允许立刻发一帧最新画面（不受字节预算等待），保证操作有即时反馈。"""
@@ -1364,11 +1514,13 @@ class ReverseServer:
             self._on_viewport(ws, msg)
             return
         if t == "ack":
-            # 页面画完一帧后回 ack（公网隧道用 ack 窗口流控，避免隧道缓冲积压旧帧）
+            # 页面画完一帧后回 ack（公网隧道用 ack 窗口流控，避免隧道缓冲积压旧帧）；
+            # n = 本次确认的包数（整帧到来时页面会丢弃排队补丁并一次 ack 多个）
             if ws is not None:
                 try:
-                    self._ack_seen.add(ws)
-                    self._inflight[ws] = 0
+                    n_ack = max(1, min(8, int(msg.get("n", 1) or 1)))
+                    for _ in range(n_ack):
+                        self._tun_on_ack(ws)
                 except Exception:  # noqa: BLE001
                     pass
                 self.wake_frame()
