@@ -100,6 +100,7 @@ public class MainActivity extends Activity {
     private int lastBtChannel = 0;    // 上次成功连上的 RFCOMM 通道（重连时优先尝试，最快恢复）
     private volatile int pendingChannel = 0;   // connectChannel() 最近一次成功所用的通道号（0=按 UUID 连上，未知）
     private boolean btReconnecting = false;
+    private volatile boolean userDiscovery = false;   // 用户正在「搜索附近蓝牙」：期间暂停自动连接，避免打断搜索
     private int btReconnectTries = 0;
     private volatile int btGen = 0;   // 重连代际：每次手动连接/新重连递增，作废旧的重连线程
     private TextView btBanner;        // 蓝牙中断时的顶部小提示条（不遮挡电脑画面）
@@ -282,13 +283,17 @@ public class MainActivity extends Activity {
         connectPanel.addView(row, rp);
 
         Button go = new Button(this);
+        go.setCompoundDrawablesWithIntrinsicBounds(0, 0, 0, 0);
         go.setText("连接地址");
         go.setAllCaps(false);
         go.setTextColor(Color.WHITE);
         go.setBackgroundColor(Color.parseColor("#3b82f6"));
         go.setOnClickListener(v -> {
             String s = addrEdit.getText().toString().trim();
-            if (!s.isEmpty()) connectWifi(s);
+            if (s.isEmpty()) return;
+            // 输入的是电脑蓝牙地址（如 90:78:41:92:E1:E4）→ 直接按 MAC 连接蓝牙，无需搜索
+            if (looksLikeBtMac(s)) connectBtAddress(s);
+            else connectWifi(s);
         });
         row.addView(go, new LinearLayout.LayoutParams(dp(120), dp(44)));
 
@@ -297,13 +302,13 @@ public class MainActivity extends Activity {
         scanBtn.setAllCaps(false);
         scanBtn.setTextColor(Color.parseColor("#dbe3ec"));
         scanBtn.setBackgroundColor(Color.parseColor("#1e2632"));
-        scanBtn.setOnClickListener(v -> startBtDiscovery());
+        scanBtn.setOnClickListener(v -> { if (scanBtn.isEnabled()) startBtDiscovery(); });
         LinearLayout.LayoutParams sp2 = new LinearLayout.LayoutParams(-1, dp(44));
         sp2.leftMargin = dp(8);
         row.addView(scanBtn, sp2);
 
         TextView btHint = new TextView(this);
-        btHint.setText("蓝牙：手机与电脑在系统设置里配对后，这里会列出已配对设备，点一下即可连接。");
+        btHint.setText("蓝牙：手机与电脑在系统设置里配对后，这里会列出已配对设备，点一下即可连接。\n换了电脑搜不到时：在上面地址栏直接输入电脑屏幕显示的蓝牙地址（形如 90:78:41:92:E1:E4），点「连接地址」即可直连。");
         btHint.setTextColor(Color.parseColor("#6b7788"));
         btHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(-1, -2);
@@ -519,7 +524,15 @@ public class MainActivity extends Activity {
                     // 只列出有名字的设备（电脑/手机/电脑蓝牙名），且尚未配对
                     String nm = null;
                     try { nm = d.getName(); } catch (Exception ignored) {}
-                    if (nm == null || nm.trim().isEmpty()) return;
+                    String addr = "";
+                    try { addr = d.getAddress(); } catch (Exception ignored) {}
+                    if (nm == null || nm.trim().isEmpty()) {
+                        // 极少数电脑广播不带名称：若正好是上次/手动记录的电脑地址也列出，方便点一下连接
+                        if (addr != null && !addr.isEmpty() && addr.equalsIgnoreCase(lastBtAddr)) {
+                            addDiscoveredRow(d, "上次的电脑");
+                        }
+                        return;
+                    }
                     if (d.getBondState() == BluetoothDevice.BOND_BONDED) return;
                     addDiscoveredRow(d, nm);
                 } else if (BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(action)) {
@@ -529,12 +542,25 @@ public class MainActivity extends Activity {
                         setStatus("已配对：" + safeName(d) + "，正在连接…");
                         connectBt(d);
                     }
+                } else if (BluetoothAdapter.ACTION_DISCOVERY_FINISHED.equals(action)) {
+                    boolean wasUserSearch = userDiscovery;
+                    userDiscovery = false;
+                    handler.post(() -> {
+                        if (scanBtn != null) scanBtn.setEnabled(true);
+                        // 只有用户主动搜索且一个设备都没搜到才报「未搜索到电脑」；自动连接被打断的情形不误导
+                        if (wasUserSearch && mode == MODE_IDLE && listBox != null && listBox.getChildCount() == 0) {
+                            setStatus("未搜索到电脑：请确认电脑端已启动服务并勾选「蓝牙直连」；"
+                                    + "若电脑是 Win11，请把 设置→蓝牙和其他设备→设备→蓝牙设备发现 改为「高级」；"
+                                    + "也可在地址栏输入电脑屏幕显示的蓝牙地址（如 90:78:41:92:E1:E4）直接连接");
+                        }
+                    });
                 }
             }
         };
         IntentFilter f = new IntentFilter();
         f.addAction(BluetoothDevice.ACTION_FOUND);
         f.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
+        f.addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED);
         registerReceiver(btReceiver, f);
     }
 
@@ -570,9 +596,47 @@ public class MainActivity extends Activity {
         });
     }
 
+    /** 判断输入是否像蓝牙 MAC 地址（AA:BB:CC:DD:EE:FF 或 AA-BB-...） */
+    private boolean looksLikeBtMac(String s) {
+        if (s == null) return false;
+        String t = s.trim();
+        return t.matches("(?i)^[0-9a-f]{2}([:\\-][0-9a-f]{2}){5}$");
+    }
+
+    /** 直接按 MAC 地址连接电脑蓝牙（换电脑 / 搜不到时手动兜底；不需要先搜索或配对） */
+    private void connectBtAddress(String mac) {
+        BluetoothAdapter adapter = getAdapter();
+        if (adapter == null) { setStatus("此设备没有蓝牙适配器"); return; }
+        if (!hasBtPermission()) {
+            requestBtPermission();
+            setStatus("需要蓝牙权限：请在弹窗中点「允许」");
+            return;
+        }
+        if (!adapter.isEnabled()) {
+            setStatus("蓝牙未开启，请先打开手机蓝牙");
+            return;
+        }
+        try {
+            if (adapter.isDiscovering()) adapter.cancelDiscovery();
+            // 正在自动连接/重连时先取消，避免和手动连接抢通道
+            btGen++;
+            btReconnecting = false;
+            handler.removeCallbacksAndMessages(null);
+            if (btBanner != null) btBanner.setVisibility(View.GONE);
+            BluetoothDevice d = adapter.getRemoteDevice(mac.trim().toUpperCase().replace('-', ':'));
+            // 旧电脑地址与此不同：断开旧记录，直接连新电脑
+            setStatus("正在连接蓝牙设备 " + mac + "（若未配对请先在手机系统蓝牙里配对电脑）…");
+            connectBt(d);
+        } catch (Exception e) {
+            setStatus("蓝牙地址无效：" + mac + "（应为 AA:BB:CC:DD:EE:FF）");
+        }
+    }
+
     private void scanBluetooth() {
         // 已经通过 Wi-Fi 或蓝牙连上时绝不能再弹出连接面板（否则会把电脑画面盖住）
         if (mode != MODE_IDLE) return;
+        // 用户正在主动「搜索附近蓝牙」时，自动连接不能抢蓝牙栈（会打断/取消搜索，导致搜不到电脑）
+        if (userDiscovery) return;
         BluetoothAdapter adapter = getAdapter();
         if (adapter == null) {
             setStatus("此设备没有蓝牙适配器");
@@ -598,7 +662,7 @@ public class MainActivity extends Activity {
             final List<BluetoothDevice> list = bonded == null ? new ArrayList<>() : new ArrayList<>(bonded);
             // 整个列表刷新放在同一个主线程任务里，避免 removeAllViews 把刚加的按钮清掉
             handler.post(() -> {
-                if (mode != MODE_IDLE) return;
+                if (mode != MODE_IDLE || userDiscovery) return;
                 listBox.removeAllViews();
                 connectPanel.setVisibility(View.VISIBLE);
                 for (BluetoothDevice d : list) {
@@ -619,18 +683,28 @@ public class MainActivity extends Activity {
                         if (a.equals(lastBtAddr)) { last = d; break; }
                     }
                 } catch (Exception ignored) {}
+                final int gen = btGen;
                 if (last != null) {
                     BluetoothDevice fl = last;
                     setStatus("正在通过蓝牙连接上次的设备…");
                     new Thread(() -> {
+                        if (userDiscovery || gen != btGen || mode != MODE_IDLE) return;
                         BluetoothSocket s = connectChannel(fl);
+                        // 用户已点「搜索附近蓝牙」/手动连接：立刻放弃自动连接，绝不再占蓝牙栈
+                        if (userDiscovery || gen != btGen || mode != MODE_IDLE) {
+                            if (s != null) { try { s.close(); } catch (Exception ignored) {} }
+                            return;
+                        }
                         if (s == null) {
-                            // 上次设备连不上 → 再尝试其他已配对设备
+                            // 上次设备（旧电脑）连不上 → 再尝试其他已配对设备
                             setStatus("正在尝试其他已配对设备…");
                             for (BluetoothDevice d : list) {
-                                if (d == fl) continue;
+                                if (d == fl || userDiscovery || gen != btGen || mode != MODE_IDLE) break;
                                 BluetoothSocket s2 = connectChannel(d);
                                 if (s2 != null) { onBtConnected(d, s2); return; }
+                            }
+                            if (mode == MODE_IDLE && !userDiscovery && gen == btGen) {
+                                setStatus("蓝牙自动连接未成功：请点「搜索附近蓝牙」找电脑，或直接在地址栏输入电脑屏幕显示的蓝牙地址后点「连接地址」");
                             }
                             return;
                         }
@@ -641,7 +715,12 @@ public class MainActivity extends Activity {
                     setStatus("正在尝试蓝牙连接已配对设备…");
                     for (BluetoothDevice d : list) {
                         new Thread(() -> {
+                            if (userDiscovery || gen != btGen || mode != MODE_IDLE) return;
                             BluetoothSocket s = connectChannel(d);
+                            if (userDiscovery || gen != btGen || mode != MODE_IDLE) {
+                                if (s != null) { try { s.close(); } catch (Exception ignored) {} }
+                                return;
+                            }
                             if (s == null) return;
                             onBtConnected(d, s);
                         }, "bt-connect").start();
@@ -668,19 +747,37 @@ public class MainActivity extends Activity {
         }
         try {
             if (adapter.isDiscovering()) adapter.cancelDiscovery();
+            // 搜索前先停掉自动连接/重连：旧版自动连接「上次的旧电脑」一直占着后台线程和蓝牙栈，
+            // 换电脑后既连不上旧电脑又打断搜索，导致永远搜不到新电脑
+            btGen++;
+            btReconnecting = false;
+            handler.removeCallbacksAndMessages(null);
+            userDiscovery = true;
             listBox.removeAllViews();
+            if (scanBtn != null) scanBtn.setEnabled(false);
             boolean ok = adapter.startDiscovery();
             if (ok) {
-                setStatus("正在搜索附近蓝牙设备…（电脑需在桌面端启动服务并勾选「蓝牙直连」）");
+                setStatus("正在搜索附近蓝牙设备…（约 12 秒；电脑需在桌面端启动服务并勾选「蓝牙直连」）");
                 handler.postDelayed(() -> {
-                    if (mode == MODE_IDLE && listBox.getChildCount() == 0) {
-                        setStatus("未搜索到蓝牙设备：请确认电脑端服务已启动并勾选「蓝牙直连」，且电脑蓝牙已开启");
+                    // 搜索按钮兜底恢复：即使没收到 DISCOVERY_FINISHED，也不能让按钮永远禁用/状态卡住
+                    if (scanBtn != null) scanBtn.setEnabled(true);
+                    if (userDiscovery && mode == MODE_IDLE) {
+                        // 搜索确实还在进行、也什么都没找到 —— 给出排查提示
+                        if (listBox != null && listBox.getChildCount() == 0) {
+                            setStatus("未搜索到电脑：请确认电脑端已启动服务并勾选「蓝牙直连」；"
+                                    + "若电脑是 Win11，请把 设置→蓝牙和其他设备→设备→蓝牙设备发现 改为「高级」；"
+                                    + "也可在地址栏输入电脑屏幕显示的蓝牙地址（如 90:78:41:92:E1:E4）直接连接");
+                        }
                     }
                 }, 12000);
             } else {
+                userDiscovery = false;
+                if (scanBtn != null) scanBtn.setEnabled(true);
                 setStatus("搜索蓝牙失败，请确认已授予「附近的设备」权限");
             }
         } catch (Exception e) {
+            userDiscovery = false;
+            if (scanBtn != null) scanBtn.setEnabled(true);
             setStatus("搜索蓝牙失败：" + e.getClass().getSimpleName());
         }
     }
@@ -753,6 +850,8 @@ public class MainActivity extends Activity {
     /** 蓝牙断线自动重连：指数退避，最多 6 次；连不上才把连接面板交给用户手动选择 */
     private void startBtReconnect(BluetoothDevice device) {
         if (device == null) { showConnectPanel(); return; }
+        // 用户正在搜索附近蓝牙（例如换了电脑）：不要自动重连旧电脑，否则会打断搜索、抢蓝牙栈
+        if (userDiscovery) return;
         btGen++;
         btReconnecting = true;
         btReconnectTries = 0;
@@ -762,6 +861,12 @@ public class MainActivity extends Activity {
     private void btReconnectOnce(BluetoothDevice device, long delay) {
         handler.postDelayed(() -> {
             if (!btReconnecting || mode != MODE_IDLE) return;
+            // 用户已点「搜索附近蓝牙」或手动连接别的电脑：放弃对旧电脑的重连
+            if (userDiscovery) {
+                btReconnecting = false;
+                if (btBanner != null) btBanner.setVisibility(View.GONE);
+                return;
+            }
             if (btReconnectTries >= 6) {
                 btReconnecting = false;
                 if (btBanner != null) btBanner.setVisibility(View.GONE);
@@ -772,7 +877,7 @@ public class MainActivity extends Activity {
             final int attempt = btReconnectTries;
             final int gen = btGen;
             new Thread(() -> {
-                if (!btReconnecting || mode != MODE_IDLE || gen != btGen) return;
+                if (!btReconnecting || mode != MODE_IDLE || gen != btGen || userDiscovery) return;
                 // 前几次走快速路径（只试上次成功的通道），失败再退回完整探测
                 BluetoothSocket s = connectChannel(device, attempt <= 3);
                 if (gen != btGen) {
@@ -833,6 +938,12 @@ public class MainActivity extends Activity {
 
     private void connectBt(BluetoothDevice device) {
         if (mode == MODE_BT) return;
+        try {
+            BluetoothAdapter a = getAdapter();
+            if (a != null && a.isDiscovering()) a.cancelDiscovery();
+        } catch (Exception ignored) {}
+        userDiscovery = false;   // 已选定设备：结束用户搜索状态
+        if (scanBtn != null) scanBtn.setEnabled(true);
         btGen++;
         btReconnecting = false;
         if (btBanner != null) btBanner.setVisibility(View.GONE);
@@ -866,6 +977,11 @@ public class MainActivity extends Activity {
      * 跳过长超时的 UUID 探测，重连从 10~30s 缩短到 1~2s。
      */
     private BluetoothSocket connectChannel(BluetoothDevice device, boolean fast) {
+        // 蓝牙搜索会严重拖慢/打断 RFCOMM 连接：连接前务必先停掉搜索
+        try {
+            BluetoothAdapter a = getAdapter();
+            if (a != null && a.isDiscovering()) a.cancelDiscovery();
+        } catch (Exception ignored) {}
         if (fast) {
             int prev = lastBtChannel;
             if (prev <= 0) {

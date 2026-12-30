@@ -115,7 +115,11 @@ def local_radio_info() -> dict:
 
 
 def enable_discoverable(enable: bool = True) -> bool:
-    """让电脑蓝牙处于可被手机连接的状态（不修改系统设置，只在本次会话生效）。"""
+    """让电脑蓝牙处于可被手机发现 + 可被连接的状态（不修改系统设置，只在本次会话生效）。
+
+    要点（Windows 文档）：必须先允许「传入连接」再开启「可发现」，否则 EnableDiscovery 会失败；
+    同时部分机型切换顺序会互相覆盖，这里两种顺序都调用一次，并用 BluetoothIsDiscoverable 校验。
+    """
     try:
         bth = ctypes.WinDLL("bthprops.cpl")
         bth.BluetoothFindFirstRadio.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
@@ -124,18 +128,52 @@ def enable_discoverable(enable: bool = True) -> bool:
         bth.BluetoothEnableDiscovery.restype = wt.BOOL
         bth.BluetoothEnableIncomingConnections.argtypes = [ctypes.c_void_p, wt.BOOL]
         bth.BluetoothEnableIncomingConnections.restype = wt.BOOL
+        bth.BluetoothIsDiscoverable.argtypes = [ctypes.c_void_p]
+        bth.BluetoothIsDiscoverable.restype = wt.BOOL
         bth.BluetoothFindRadioClose.argtypes = [ctypes.c_void_p]
         find, h = _find_first_radio(bth)
         if not find:
             return False
         try:
-            bth.BluetoothEnableDiscovery(h, bool(enable))
-            bth.BluetoothEnableIncomingConnections(h, bool(enable))
+            val = bool(enable)
+            bth.BluetoothEnableIncomingConnections(h, val)
+            bth.BluetoothEnableDiscovery(h, val)
+            if val:
+                # 个别驱动在连续调用时会丢掉前一次设置：校验未生效再补一次
+                if not bth.BluetoothIsDiscoverable(h):
+                    bth.BluetoothEnableIncomingConnections(h, True)
+                    bth.BluetoothEnableDiscovery(h, True)
+                return bool(bth.BluetoothIsDiscoverable(h))
             return True
         finally:
             bth.BluetoothFindRadioClose(find)
     except Exception:  # noqa: BLE001
         return False
+
+
+def bluetooth_status() -> dict:
+    """当前本机蓝牙状态：{name, address, discoverable, connectable, ok}。"""
+    info = local_radio_info()
+    info.update({"discoverable": False, "connectable": False})
+    try:
+        bth = ctypes.WinDLL("bthprops.cpl")
+        bth.BluetoothIsDiscoverable.argtypes = [ctypes.c_void_p]
+        bth.BluetoothIsDiscoverable.restype = wt.BOOL
+        bth.BluetoothIsConnectable.argtypes = [ctypes.c_void_p]
+        bth.BluetoothIsConnectable.restype = wt.BOOL
+        bth.BluetoothFindFirstRadio.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+        bth.BluetoothFindFirstRadio.restype = ctypes.c_void_p
+        bth.BluetoothFindRadioClose.argtypes = [ctypes.c_void_p]
+        find, h = _find_first_radio(bth)
+        if find:
+            try:
+                info["discoverable"] = bool(bth.BluetoothIsDiscoverable(h))
+                info["connectable"] = bool(bth.BluetoothIsConnectable(h))
+            finally:
+                bth.BluetoothFindRadioClose(find)
+    except Exception:  # noqa: BLE001
+        pass
+    return info
 
 
 class BluetoothTunnelServer:
@@ -150,6 +188,7 @@ class BluetoothTunnelServer:
         self.running = False
         self._sock: Optional[socket.socket] = None
         self._thread: Optional[threading.Thread] = None
+        self._keep_loop: Optional[threading.Thread] = None
         self._clients: List[socket.socket] = []
         self._lock = threading.Lock()
         self.address = ""
@@ -193,7 +232,16 @@ class BluetoothTunnelServer:
         self.running = True
         self._thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._thread.start()
+        self._keep_loop = threading.Thread(target=self._keep_discoverable_loop, daemon=True)
+        self._keep_loop.start()
         self._emit(f"## 蓝牙直连已就绪：{info.get('name', '')} ({self.address}) 通道 {self.channel}（通道随电脑配置自动选择）")
+        st = bluetooth_status()
+        disc = st.get("discoverable", False)
+        self._emit(f"## 本机蓝牙名称「{info.get('name', '')}」 地址 {self.address} · 可被发现：{'是' if disc else '否'}")
+        if not disc:
+            self._emit("## 提示：当前电脑蓝牙不可被发现，手机搜索附近蓝牙将找不到它。"
+                       "请到 Windows 设置 → 蓝牙和其他设备 → 设备 → 蓝牙设备发现 改为「高级」，"
+                       "并勾选「更多蓝牙设置 → 允许蓝牙设备查找此电脑」；也可在手机 App 里直接输入上面这个蓝牙地址连接")
         return True
 
     def stop(self):
@@ -222,6 +270,21 @@ class BluetoothTunnelServer:
                 self.on_client(len(self._clients))
             except Exception:  # noqa: BLE001
                 pass
+
+    def _keep_discoverable_loop(self):
+        """后台保持可被发现：BluetoothEnableDiscovery 只在调用进程存活期间有效，
+        且系统设置（设备发现=默认）可能随时把它关掉，这里每 20 秒补一次。"""
+        while self.running:
+            try:
+                st = bluetooth_status()
+                if st.get("ok") and not st.get("discoverable"):
+                    enable_discoverable(True)
+            except Exception:  # noqa: BLE001
+                pass
+            for _ in range(20):
+                if not self.running:
+                    return
+                time.sleep(1.0)
 
     def _accept_loop(self):
         while self.running:

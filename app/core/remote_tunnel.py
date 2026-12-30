@@ -1,12 +1,22 @@
 """公网远程访问隧道：把本机「手机控制电脑」页面服务暴露到公网，只要双方能上网就能互相访问。
 
-实现方式（按优先级自动尝试，只依赖系统自带能力，无需管理员权限、无需注册账号）：
+实现方式（按优先级自动尝试，只依赖系统内置能力，无需管理员权限、无需注册账号）：
 1. SSH 反向隧道（`ssh -R 80:127.0.0.1:<port>`），服务商依次尝试：
-   - serveo.net                → https://<随机子域>.serveousercontent.com
-   - localhost.run             → https://<随机子域>.lhr.life
-   - pinggy.io (ssh -p 443)    → https://<随机子域>.a.free.pinggy.link
-   服务商分配公网地址后，其边缘节点把公网 HTTPS 流量转发回本机端口。
+   - serveo.net（22 端口，失败自动改走 443） → https://<随机子域>.serveousercontent.com
+   - pinggy.io（443 端口，免费）              → https://<随机子域>.free.pinggy.net / .run.pinggy-free.link
+   - localhost.run（需 ssh 密钥才下发地址）   → https://<随机子域>.lhr.life
 2. cloudflared quick tunnel（内置 `vendor/cloudflared/cloudflared.exe`，作为兜底）。
+
+在「另一台电脑」上也能成功建立的关键处理（v0.6.1）：
+- 独立后台读线程读取子进程输出（非阻塞）：旧版在主循环里用阻塞 `stdout.read(1)` 判超时，
+  服务商输出分块到达时会卡死在 read 上、永不超时（实测 localhost.run 会卡 45s+ 拖死整条隧道）；
+- 忽略目标机残留的 `~/.ssh/config`（`-F NUL`）并禁用密码/交互提示（`BatchMode=yes`），
+  避免陌生电脑上的 ssh 配置或密码弹窗阻塞隧道；
+- 内置 ssh.exe / ssh-keygen.exe（随 exe 打包到 `_MEIPASS/ssh/`）：目标电脑没装 OpenSSH
+  （精简版系统/旧 Windows）也能建隧道；首次运行自动生成专用 ed25519 密钥（存配置目录，
+  不碰用户 ~/.ssh），并显式 `-i` 传入，认证失败时自动换 443 端口重试；
+- 匹配各服务商 2026-12 实测的真实域名（pinggy 免费隧道是 *.free.pinggy.net / *.run.pinggy-free.link）；
+- 各服务商等待上限收紧，避免一个慢服务商耗尽整轮重试时间。
 
 对外行为：
 - 构造 `RemoteTunnel(port, on_url, on_log, on_stop, token)`，调用 `start()` 后在后台线程里
@@ -31,6 +41,10 @@ from typing import Callable, List, Optional, Tuple
 
 
 # 隧道服务商定义：(名称, ssh 参数模板（不含可执行文件）, 公网地址正则)
+# 正则必须覆盖各服务商真实分配的域名（2026-12 实测）：
+#   serveo        https://<hex>-<ip>.serveousercontent.com
+#   pinggy 免费   https://<名>.free.pinggy.net 或 https://<名>.run.pinggy-free.link
+#   localhost.run https://<名>.lhr.life（需要 ssh 密钥；无密钥时只输出欢迎信息不下发地址）
 _PROVIDERS: List[Tuple[str, List[str], str]] = [
     (
         "serveo.net",
@@ -38,16 +52,19 @@ _PROVIDERS: List[Tuple[str, List[str], str]] = [
         r"https://[a-z0-9\-]+\.serveousercontent\.com",
     ),
     (
+        "pinggy.io",
+        ["-p", "443", "-R", "0:127.0.0.1:{port}", "a.pinggy.io"],
+        r"https://[a-z0-9\-]+\.(?:free\.pinggy\.net|run\.pinggy-free\.link|a\.free\.pinggy\.link|pinggy\.link)",
+    ),
+    (
         "localhost.run",
         ["-R", "80:127.0.0.1:{port}", "localhost.run"],
         r"https://[a-z0-9\-]+\.lhr\.life",
     ),
-    (
-        "pinggy.io",
-        ["-p", "443", "-R", "0:127.0.0.1:{port}", "a.pinggy.io"],
-        r"https://[a-z0-9\-]+\.(?:a\.free\.pinggy\.link|pinggy\.link)",
-    ),
 ]
+
+# 各服务商等待公网地址的上限（秒）
+_TIMEOUTS = {"serveo.net": 18.0, "pinggy.io": 20.0, "localhost.run": 10.0}
 
 # cloudflared 输出里的公网地址（trycloudflare 快速隧道）
 _CF_URL_RE = re.compile(r"https://[a-z0-9\-]+\.trycloudflare\.com")
@@ -56,8 +73,11 @@ _CREATE_NO_WINDOW = 0x08000000
 
 
 def _find_ssh() -> Optional[str]:
-    """定位系统 OpenSSH 客户端（Windows 10/11 自带，或 Git 附带）。"""
+    """定位 ssh 客户端：优先随 exe 打包的副本，其次系统 OpenSSH，最后 Git 附带。"""
     cands: List[str] = []
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        cands.append(os.path.join(base, "ssh", "ssh.exe"))
     if os.name == "nt":
         cands += [
             os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "OpenSSH", "ssh.exe"),
@@ -65,6 +85,26 @@ def _find_ssh() -> Optional[str]:
             os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "Git", "usr", "bin", "ssh.exe"),
         ]
     w = shutil.which("ssh")
+    if w:
+        cands.append(w)
+    for c in cands:
+        if c and os.path.isfile(c):
+            return c
+    return None
+
+
+def _find_ssh_keygen() -> Optional[str]:
+    """定位 ssh-keygen（首次生成专用临时密钥用）。"""
+    cands: List[str] = []
+    base = getattr(sys, "_MEIPASS", None)
+    if base:
+        cands.append(os.path.join(base, "ssh", "ssh-keygen.exe"))
+    if os.name == "nt":
+        cands += [
+            os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "OpenSSH", "ssh-keygen.exe"),
+            os.path.join(os.environ.get("ProgramFiles", r"C:\Program Files"), "OpenSSH", "ssh-keygen.exe"),
+        ]
+    w = shutil.which("ssh-keygen")
     if w:
         cands.append(w)
     for c in cands:
@@ -118,6 +158,7 @@ class RemoteTunnel:
         self._drain: Optional[threading.Thread] = None
         self._stop = threading.Event()
         self._lock = threading.Lock()
+        self._key_path: str = ""
 
     # ------------------------------------------------------------------ 日志
     def _emit(self, text: str):
@@ -126,6 +167,32 @@ class RemoteTunnel:
                 self.on_log(text)
             except Exception:  # noqa: BLE001
                 pass
+
+    # ------------------------------------------------------------------ 专用 SSH 密钥
+    def _ssh_key(self) -> str:
+        """准备一个专用 ed25519 密钥（放配置目录，不碰用户 ~/.ssh）。失败返回空串。"""
+        if self._key_path:
+            return self._key_path
+        try:
+            from . import config as _config
+
+            d = _config.config_dir()
+            key = os.path.join(d, "tunnel_ed25519")
+            if not os.path.isfile(key):
+                kg = _find_ssh_keygen()
+                if not kg:
+                    return ""
+                r = subprocess.run(
+                    [kg, "-t", "ed25519", "-N", "", "-f", key, "-q"],
+                    capture_output=True, timeout=15,
+                    creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0,
+                )
+                if r.returncode != 0 or not os.path.isfile(key):
+                    return ""
+            self._key_path = key
+            return key
+        except Exception:  # noqa: BLE001
+            return ""
 
     # ------------------------------------------------------------------ 生命周期
     def start(self) -> bool:
@@ -201,10 +268,14 @@ class RemoteTunnel:
             if ssh:
                 for name, args, pat in _PROVIDERS:
                     attempts.append(("ssh", name, ssh, args, pat))
+                # 兜底：22 端口被公司/校园网封掉时，serveo 再走 443 端口试一次
+                for name, args, pat in _PROVIDERS:
+                    if name == "serveo.net":
+                        attempts.append(("ssh", name + "/443", ssh, ["-p", "443"] + args, pat))
             if cf:
                 attempts.append(("cloudflared", "cloudflared", cf, [], ""))
             if not attempts:
-                self._emit("## 远程访问不可用：未找到系统 OpenSSH（ssh.exe）与 cloudflared")
+                self._emit("## 远程访问不可用：未找到 ssh.exe 与 cloudflared（可安装系统 OpenSSH 或重新下载完整版程序）")
                 return
 
             # 最多 3 轮；每轮里按顺序尝试各服务商，第一个成功拿到公网地址的就用
@@ -248,27 +319,39 @@ class RemoteTunnel:
     def _build_cmd(self, kind: str, exe: str, args: List[str]):
         if kind == "ssh":
             cmd = [exe, "-tt",
+                   # 忽略目标机残留的 ~/.ssh/config（陌生电脑上可能阻塞或改坏参数）
+                   "-F", "NUL" if os.name == "nt" else "/dev/null",
                    "-o", "StrictHostKeyChecking=no",
-                   "-o", "UserKnownHostsFile=/dev/null",
-                   "-o", "ConnectTimeout=15",
+                   "-o", "UserKnownHostsFile=" + ("NUL" if os.name == "nt" else "/dev/null"),
+                   "-o", "ConnectTimeout=8",
                    "-o", "ServerAliveInterval=20",
                    "-o", "ServerAliveCountMax=3",
-                   "-o", "ExitOnForwardFailure=yes"] + [a.format(port=self.port) for a in args]
+                   "-o", "ExitOnForwardFailure=yes",
+                   # 只允许公钥 / 键盘交互（serveo 用 keyboard-interactive 免密放行），
+                   # 禁用密码认证，避免陌生电脑的密码提示卡住隧道
+                   "-o", "PreferredAuthentications=publickey,keyboard-interactive",
+                   "-o", "PasswordAuthentication=no"]
+            key = self._ssh_key()
+            if key:
+                cmd += ["-i", key, "-o", "IdentitiesOnly=yes"]
+            cmd += [a.format(port=self.port) for a in args]
             return cmd
         return [exe, "tunnel", "--url", f"http://127.0.0.1:{self.port}", "--no-autoupdate"]
 
     def _try_one(self, kind: str, name: str, exe: str, args: List[str], pat: str) -> bool:
         """启动一个隧道进程并等它输出公网地址；成功返回 True（此时进程仍在运行）。"""
+        base_name = name.split("/", 1)[0]
         self._emit(f"## 正在通过 {name} 建立公网隧道…")
         cmd = self._build_cmd(kind, exe, args)
         regex = re.compile(pat) if pat else _CF_URL_RE
+        is_ssh = kind == "ssh"
         try:
             env = dict(os.environ)
             env.setdefault("TERM", "xterm")
             proc = subprocess.Popen(
                 cmd,
                 # ssh 需要保留 stdin 管道：-tt 分配伪终端，DEVNULL 会立刻 EOF 断开
-                stdin=subprocess.PIPE if kind == "ssh" else subprocess.DEVNULL,
+                stdin=subprocess.PIPE if is_ssh else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 bufsize=0,
@@ -281,78 +364,94 @@ class RemoteTunnel:
         with self._lock:
             self._proc = proc
 
-        deadline = time.time() + 35.0
-        buf = b""
-        url = ""
-        try:
-            while time.time() < deadline and not self._stop.is_set():
-                if proc.poll() is not None:
-                    try:
-                        rest = proc.stdout.read() if proc.stdout else b""
-                    except Exception:  # noqa: BLE001
-                        rest = b""
-                    buf += rest or b""
-                    break
-                try:
-                    chunk = proc.stdout.read(1) if proc.stdout else b""
-                except Exception:  # noqa: BLE001
-                    chunk = b""
-                if not chunk:
-                    time.sleep(0.02)
-                    continue
-                buf += chunk
-                if len(buf) > 131072:
-                    buf = buf[-65536:]
-                m = regex.search(buf.decode("utf-8", errors="replace"))
-                if m:
-                    url = m.group(0).rstrip("/")
-                    break
-            if url:
-                self.url = url
-                # serveo 对匿名隧道会在浏览器里插一页「Continue to Site」警告页；
-                # 地址附带 serveo-skip-browser-warning=true 时它会 302 到干净地址并下发 cookie，用户无感知
-                if "serveo" in name:
-                    self.access_url = f"{url}/?k={self.token}&serveo-skip-browser-warning=true"
-                else:
-                    self.access_url = f"{url}/?k={self.token}"
-                self.provider = name
-                # 之后持续读走进程输出，避免管道写满把隧道卡住
-                self._start_drain(proc)
-                self._emit(f"## 公网隧道已建立（{name}）：{self.access_url}")
-                self._emit("## 手机只要联网（Wi-Fi / 4G / 5G 均可）打开该地址，或在 App 里粘贴该地址即可远程控制")
-                if self.on_url:
-                    try:
-                        self.on_url(self.access_url)
-                    except Exception:  # noqa: BLE001
-                        pass
-                return True
-            text = buf.decode("utf-8", errors="replace")
-            hint = ""
-            for line in text.splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                low = line.lower()
-                if any(k in low for k in ("429", "rate", "error", "failed", "denied", "permission", "too many")):
-                    hint = line
-            if hint:
-                self._emit(f"## {name} 未分配公网地址：{hint[:120]}")
+        timeout = _TIMEOUTS.get(base_name, 18.0) if is_ssh else 22.0
+        buf = bytearray()
+        state = {"url": ""}
+        found = threading.Event()
+
+        def _reader():
+            # 独立线程非阻塞地读走输出：即使 -tt 输出分块到达，也不会卡在 read 上导致超时失效；
+            # 找到地址后仍继续读走（drain），避免管道写满把隧道卡住；进程退出时自然结束。
+            try:
+                out = proc.stdout
+                if out is None:
+                    return
+                read = getattr(out, "read1", None) or out.read
+                while True:
+                    chunk = read(2048)
+                    if not chunk:
+                        break
+                    if not state["url"]:
+                        buf.extend(chunk)
+                        if len(buf) > 131072:
+                            del buf[: len(buf) - 65536]
+                        m = regex.search(buf.decode("utf-8", errors="replace"))
+                        if m:
+                            state["url"] = m.group(0).rstrip("/")
+                            found.set()
+            except Exception:  # noqa: BLE001
+                pass
+            finally:
+                found.set()
+
+        th = threading.Thread(target=_reader, name="tunnel-reader", daemon=True)
+        th.start()
+        deadline = time.time() + timeout
+        while not found.is_set() and not self._stop.is_set() and time.time() < deadline:
+            if proc.poll() is not None:
+                th.join(timeout=0.3)
+                break
+            found.wait(0.1)
+        url = state["url"]
+        if url and proc.poll() is None:
+            self.url = url
+            # serveo 对匿名隧道会在浏览器里插一页「Continue to Site」警告页；
+            # 地址附带 serveo-skip-browser-warning=true 时它会 302 到干净地址并下发 cookie，用户无感知
+            if "serveo" in name:
+                self.access_url = f"{url}/?k={self.token}&serveo-skip-browser-warning=true"
             else:
-                self._emit(f"## {name} 未分配公网地址，换下一个隧道方案…")
-        finally:
-            if not url:
-                self._kill_proc()
+                self.access_url = f"{url}/?k={self.token}"
+            self.provider = base_name
+            self._drain = th
+            self._emit(f"## 公网隧道已建立（{name}）：{self.access_url}")
+            self._emit("## 手机只要联网（Wi-Fi / 4G / 5G 均可）打开该地址，或在 App 里粘贴该地址即可远程控制")
+            if self.on_url:
+                try:
+                    self.on_url(self.access_url)
+                except Exception:  # noqa: BLE001
+                    pass
+            return True
+
+        # 失败/超时：清理进程（进程退出后读线程自然结束）
+        self._kill_proc()
+        try:
+            th.join(timeout=0.6)
+        except Exception:  # noqa: BLE001
+            pass
+        text = bytes(buf).decode("utf-8", errors="replace")
+        hint = ""
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            low = line.lower()
+            if any(k in low for k in ("429", "rate", "error", "failed", "denied", "permission", "too many")):
+                hint = line
+        if hint:
+            self._emit(f"## {name} 未分配公网地址：{hint[:120]}")
+        else:
+            self._emit(f"## {name} 未分配公网地址，换下一个隧道方案…")
         return False
 
     def _start_drain(self, proc: subprocess.Popen):
-        """后台线程持续读走隧道进程的 stdout/stderr，并在进程退出时清理。"""
+        """兼容保留：后台线程读走隧道进程输出。"""
         def _drain():
             try:
                 out = proc.stdout
                 if out is None:
                     return
                 while True:
-                    chunk = out.read(4096)
+                    chunk = out.read1(4096)
                     if not chunk:
                         break
             except Exception:  # noqa: BLE001
@@ -369,7 +468,7 @@ class RemoteTunnel:
         while not self._stop.is_set():
             if p.poll() is not None:
                 return
-            time.sleep(0.3)
+            time.sleep(1.0)
 
 
 def mask_token(url: str) -> str:

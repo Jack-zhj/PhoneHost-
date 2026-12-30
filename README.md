@@ -8,7 +8,38 @@
 - **手机控制电脑**：手机浏览器扫码，或安装 Android App 经 **Wi-Fi / 蓝牙** 直连，实时查看并触控电脑桌面
 - **远程控制（公网）**：双方只要能上网（不同 Wi-Fi、4G/5G 均可）就能控制，桌面端一键开公网隧道并给出带访问令牌的 https 地址
 
-> 当前版本 **v0.6.0**：联网即可远程控制 —— 新增「远程访问（公网）」开关，电脑自动建立公网隧道（serveo.net SSH 反向隧道，自动回退 localhost.run / pinggy / 内置 cloudflared），生成带随机访问令牌的 https 地址；手机在任意网络（Wi-Fi / 4G / 5G）打开该地址（或 App 里粘贴该地址）即可控制电脑。访问令牌保护：公网请求无令牌一律 403，局域网 / USB / 蓝牙直连保持免密。v0.5.1 蓝牙清晰度与 v0.5.0 蓝牙优化全部保留。
+> 当前版本 **v0.6.1**（App v1.4.0）：换电脑不再连不上 —— 修复两台典型问题：**① 换电脑后手机 App 搜不到/连不上新电脑蓝牙**（桌面端强制开启并保持蓝牙可被发现、日志给出本机蓝牙名与 MAC、Win11「蓝牙设备发现=高级」指引；App 搜索时暂停对旧电脑的自动连接/重连、支持在地址栏直接输入电脑蓝牙地址 `AA:BB:CC:DD:EE:FF` 直连）；**② 在其他电脑上公网隧道一直不成功**（重写 `remote_tunnel.py`：独立读线程彻底修掉阻塞读卡死、忽略目标机 `~/.ssh/config`、禁用密码/交互提示、自动生成专用密钥、内置 `ssh.exe`/`ssh-keygen.exe` 随 exe 分发、修正 pinggy 真实域名、443 兜底重试）。
+>
+> v0.6.0 基础能力保留：**远程访问（公网）** —— 电脑自动建立公网隧道（serveo.net SSH 反向隧道，自动回退 pinggy / localhost.run / 内置 cloudflared），生成带随机访问令牌的 https 地址；手机在任意网络（Wi-Fi / 4G / 5G）打开该地址（或 App 里粘贴该地址）即可控制电脑。访问令牌保护：公网请求无令牌一律 403，局域网 / USB / 蓝牙直连保持免密。
+
+### v0.6.1 · 换电脑后的蓝牙与公网隧道修复
+
+**① 换电脑后手机 App 找不到电脑蓝牙（提示「电脑申请蓝牙连接」却找不到电脑）**
+
+- **根因**：Windows 的 `BluetoothEnableDiscovery` 只在调用进程存活期间有效，且 Win11 默认「蓝牙设备发现 = 默认」会隐藏非常见蓝牙设备；同时 App 记住旧电脑 `last_bt_addr` 并不断自动连接/重连旧电脑，把蓝牙栈占住、打断「搜索附近蓝牙」
+- **桌面端（`tunnel_server.py`）**：
+  - `enable_discoverable()` 改为先 `BluetoothEnableIncomingConnections` 再 `BluetoothEnableDiscovery`，并用 `BluetoothIsDiscoverable` 校验，失败再补调一次
+  - 启动后打印：`## 本机蓝牙名称「<电脑名>」 地址 AA:BB:CC:DD:EE:FF · 可被发现：是/否`；不可被发现时给出 Win11 操作指引
+  - 后台线程每 20s 检查一次可发现状态，被系统重置时自动重新开启
+- **手机 App（`MainActivity.java`，v1.4.0 / versionCode 5）**：
+  - 点「搜索附近蓝牙」前：先停掉对旧电脑的自动连接/重连（`btGen++`、`btReconnecting=false`、清 handler 回调），搜索期间 `userDiscovery` 标志让自动连接/断线重连全部暂停
+  - 「连接地址」按钮支持直接输入电脑蓝牙 MAC（`AA:BB:CC:DD:EE:FF` 或 `AA-BB-…`）→ 按地址直连，不需要先搜索或配对
+  - 监听 `ACTION_DISCOVERY_FINISHED`，搜索结束且没结果时提示排查（电脑端是否勾选「蓝牙直连」、Win11 发现模式改「高级」、手动输入 MAC）
+  - 连接前统一 `cancelDiscovery()`，避免搜索拖慢/打断 RFCOMM 连接；搜索按钮搜索期间禁用、结束/兜底 12s 后恢复
+  - 广播无名称但地址等于上次电脑的设备也会列出；自动连接失败时提示改用搜索或手动 MAC
+
+**② 在其他电脑上公网隧道一直不成功**
+
+- **根因**：旧 `_try_one` 在主循环里用阻塞 `stdout.read(1)` 再判超时，输出分块到达时会卡死在 read 上永不超时（实测 localhost.run 卡 45s+ 拖死整条隧道）；pinggy 地址正则匹配不上真实域名 `*.free.pinggy.net` / `*.run.pinggy-free.link`；目标机遗留 `~/.ssh/config`、密码/交互提示阻塞、没有用户密钥（serveo 匿名）导致认证失败
+- **重写 `app/core/remote_tunnel.py`**：
+  - 独立后台读线程 + `Event` + deadline，任何输出都能按时返回（实测 serveo 3~4s、pinggy 8~16s）
+  - `ssh -tt -F NUL -o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o BatchMode=yes -o PreferredAuthentications=publickey,keyboard-interactive -o PasswordAuthentication=no -i <专用密钥>`；首次运行用 `ssh-keygen` 在配置目录生成 `tunnel_ed25519`（不碰用户 `~/.ssh`）
+  - 随 exe 打包 `vendor/ssh/ssh.exe` 与 `ssh-keygen.exe`（`_MEIPASS/ssh/`），系统没装 OpenSSH 也能建隧道
+  - provider 顺序：serveo.net → pinggy.io → localhost.run，serveo 失败再走 `-p 443` 兜底，最后 cloudflared
+  - 缩短各 provider 超时（18/20/10s），失败给出明确提示
+- **实测**：v0.6.1 打包后 `RemoteTunnel` 经 UI 开关成功出公网地址并公网可访问（带 `?k=` 令牌）；serveo 3.1~3.5s 出地址，模拟全新 HOME 环境 5.6s 成功；EXE 内含 `ssh/ssh.exe`、`ssh/ssh-keygen.exe` 与新 `remote_tunnel` 模块
+
+### v0.6.0 · 联网即可远程控制（公网隧道）
 
 ## 功能
 
@@ -17,14 +48,14 @@
 - **需求**：不再局限于同一 Wi-Fi / 蓝牙 —— 只要手机和电脑都能联网，手机就能控制电脑
 - **桌面端**：新增复选框「远程访问（公网，双方能上网即可）」（默认记住上次选择）；启动服务时自动建立公网隧道，界面出现「公网地址」行（可一键复制），二维码自动换成公网地址（手机扫码任意网络可连）；日志显示隧道进度
 - **隧道方案**（按顺序自动尝试，全部无需注册账号 / 管理员权限）：
-  1. **serveo.net** SSH 反向隧道（`ssh -tt -R 80:127.0.0.1:<端口>`）→ `https://<随机子域>.serveousercontent.com`
-  2. **localhost.run** → `https://<随机子域>.lhr.life`
-  3. **pinggy.io**（443 端口）→ `https://<随机子域>.pinggy.link`
+  1. **serveo.net** SSH 反向隧道（`ssh -tt -R 80:127.0.0.1:<端口>`，失败自动走 `-p 443`）→ `https://<随机子域>.serveousercontent.com`
+  2. **pinggy.io**（443 端口）→ `https://<随机子域>.free.pinggy.net` 或 `.run.pinggy-free.link`
+  3. **localhost.run** → `https://<随机子域>.lhr.life`
   4. **cloudflared quick tunnel**（已打包进 exe，`vendor/cloudflared/cloudflared.exe` 2026.12.2）→ `https://<随机>.trycloudflare.com`
   - 隧道进程意外退出会自动换下一个方案重连（最多 3 轮）；全部失败会给出明确提示（局域网 / 蓝牙不受影响）
   - serveo 的匿名隧道会在浏览器里插「Continue to Site」警告页：生成地址时自动附加 `serveo-skip-browser-warning=true`，浏览器会 302 到干净地址并写入 cookie，用户无需点击
 - **访问令牌（安全）**：启用远程访问时服务端生成随机令牌（`secrets.token_urlsafe`），公网地址形如 `https://xxx/?k=<令牌>`；`ReverseServer.access_token` 非空时，带代理头（`X-Forwarded-For` 等）的公网请求若缺少/错误令牌，HTTP 返回 **403**、WebSocket 握手直接被拒（1008）；局域网 / USB / 蓝牙直连不带代理头，保持原来的免密体验。页面 JS 从 URL 读取 `k` 并记入 sessionStorage，WebSocket 重连自动带上 `?k=`
-- **手机端**：无需改动连接方式 —— 浏览器直接打开公网地址；Android App（v1.3.0）把公网地址粘贴进地址栏点「连接地址」即可（同时修掉：带 `?k=` 查询串的地址不再被错误补 `/`；提示语改为「…或粘贴公网地址」）
+- **手机端**：无需改动连接方式 —— 浏览器直接打开公网地址；Android App（v1.3.0 / 现 v1.4.0）把公网地址粘贴进地址栏点「连接地址」即可（同时修掉：带 `?k=` 查询串的地址不再被错误补 `/`；提示语改为「…或粘贴公网地址」）
 - **实测**（手机**关闭 Wi-Fi 走 4G/5G**）：App 粘贴公网地址 → 约 4s 出画面（`/ws?k=…` 握手成功、`clients: 1`、画面按手机分辨率调整到 1920px）；点屏幕 → 服务端收到 `click` 坐标；公网无令牌 GET = 403、带令牌 = 200；WebSocket 无令牌 403、带令牌正常收帧（约 67KB/帧）与回车事件；打包后 exe 内含 cloudflared 资源，`app.core.config` = 0.6.0
 - 新增/改动文件：`app/core/remote_tunnel.py`（隧道进程管理 + 地址解析 + 自动重连）、`app/ui/page_reverse.py`（远程访问复选框 / 公网地址行 / 复制 / 日志）、`app/core/reverse_server.py`（access_token 鉴权 + 页面 JS 带 k）、`app/core/config.py`（`reverse_remote` 默认项、`APP_VERSION=0.6.0`）、`android/`（App 1.3.0 / versionCode 4）
 
@@ -58,11 +89,12 @@
 
 ### 手机控制电脑 · Android App
 
-- 原生 App「手机控制电脑」（`android/手机控制电脑.apk`，约 38 KB，v1.2.0 / versionCode 3，minSdk 26 / targetSdk 34）
+- 原生 App「手机控制电脑」（`android/手机控制电脑.apk`，约 38 KB，**v1.4.0 / versionCode 5**，minSdk 26 / targetSdk 34）
 - **Wi-Fi 自动发现**：打开 App 自动并发扫描局域网内的电脑 8765 端口（HTTP 校验确认是 PhoneHost 服务），发现即连
 - **蓝牙直连（无需同一 Wi-Fi）**：
   - 桌面端勾选「蓝牙直连（手机 App）」后监听 RFCOMM 通道（自动挑空闲通道 4~15，并开启可发现）
   - App 列出已配对设备；「搜索附近蓝牙」主动发现电脑并一键配对（`createBond`）后自动连接
+  - **换电脑后搜不到/连不上（v1.4.0）**：搜索前先取消对旧电脑的自动连接/断线重连、搜索期间暂停自动连接；支持在地址栏直接输入电脑屏幕显示的蓝牙地址（`AA:BB:CC:DD:EE:FF`）点「连接地址」直连；监听 `DISCOVERY_FINISHED` 在无结果时提示 Win11「蓝牙设备发现=高级」或手动输入 MAC
   - App 记住上次成功的设备，优先连接，加快首次出画面
   - **蓝牙数据隧道**：App 在手机本地 `127.0.0.1:8765` 起代理，把 HTTP / WebSocket 字节经 RFCOMM 多路复用隧道转发到电脑端页面服务 —— 没有同一 Wi-Fi 也能完整看到画面并触控（已真机实测）
 - **连接后界面自动隐藏（v0.4.0 改进）**：连上后整个 App 界面（连接面板 + 工具栏）自动从画面消失，屏幕上只剩电脑桌面，只在**屏幕顶部正中**留一条 56×4px 的细拉手；**从屏幕顶部向下滑动**即可把工具栏从顶部拉出，5.2 秒无操作自动收回；工具栏按钮更紧凑（状态缩为绿点，一行放得下：键盘/按键/右键/旋转/铺满/全屏/退出）；轻点拉手也能展开；点在画面顶部其它位置仍是正常左键点击（不吞点击）
@@ -170,6 +202,7 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed \
   --add-data "$PWD/vendor/scrcpy;scrcpy" \
   --add-data "$PWD/app/resources;resources" \
   --add-data "$PWD/vendor/cloudflared;cloudflared" \
+  --add-data "$PWD/vendor/ssh;ssh" \
   --hidden-import websockets.asyncio.server --hidden-import websockets.http11 \
   --hidden-import websockets.datastructures \
   --hidden-import qrcode --hidden-import qrcode.image.pil \
@@ -181,6 +214,7 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed \
 Android App（纯命令行构建，无需 Gradle，需 Android SDK build-tools 37 + JDK 11+）：
 
 ```bash
+export PHONEHOST_KS_PASS=你的密钥库口令   # 必填：签名密钥库口令（勿写进仓库）
 bash android/build_apk.sh
 # 产物：android/手机控制电脑.apk（v2 签名；keystore 首次自动生成在 android/phonehost.keystore）
 ```
@@ -217,6 +251,7 @@ android/
   手机控制电脑.apk     # 构建产物
 vendor/scrcpy/        # 内置 scrcpy 3.3.3 (Windows x64)
 vendor/cloudflared/   # 内置 cloudflared 2026.12.2 (远程访问兜底隧道)
+vendor/ssh/           # 内置 OpenSSH 9.5p1 ssh.exe / ssh-keygen.exe（公网隧道用，目标机没装 ssh 也能用）
 main.py               # 入口
 dist/手机主机管家.exe  # 打包产物
 ```
@@ -226,7 +261,8 @@ dist/手机主机管家.exe  # 打包产物
 - 桌面端：Python 3.13 + PyQt5 5.15 + PyInstaller 6（单文件，内置 scrcpy 3.3.3 及 adb）
 - 投屏引擎（电脑控制手机）：scrcpy 3.3.3（免 root，通过 adb 临时推送 server）
 - 手机控制电脑：Python 线程内 asyncio + `websockets 17`；同端口 `GET /` 返回内嵌 HTML，`/ws` 推送二进制 JPEG 帧并接收 JSON 触控消息；抓屏 GDI `BitBlt`（top-down DIB），输入 `SendInput`（含 `KEYEVENTF_UNICODE` 中文、`KEYEVENTF_EXTENDEDKEY` 扩展键）
-- 蓝牙：Windows Winsock `AF_BTH` / `BTPROTO_RFCOMM` 监听通道 4~15（需 `BLUETOOTH_FIND_RADIO_PARAMS` 结构体 + MAC 倒序为 MSB 顺序才能 bind）；手机端先试标准 SPP UUID、自定义 UUID，再反射 `createRfcommSocket(ch)` 通道 4~15
+- 蓝牙：Windows Winsock `AF_BTH` / `BTPROTO_RFCOMM` 监听通道 4~15（需 `BLUETOOTH_FIND_RADIO_PARAMS` 结构体 + MAC 倒序为 MSB 顺序才能 bind）；手机端先试标准 SPP UUID、自定义 UUID，再反射 `createRfcommSocket(ch)` 通道 4~15。桌面端启动时强制开启并 20s 守护蓝牙可发现状态（`BluetoothEnableIncomingConnections` → `BluetoothEnableDiscovery` → `BluetoothIsDiscoverable` 校验）
 - 蓝牙隧道帧格式（单字节类型 + 4 字节大端长度 + 载荷）：`H` 握手 / `O` OPEN(cid+端口) / `D` DATA(cid+字节) / `C` CLOSE(cid)；电脑端按 cid 建到 `127.0.0.1:8765` 的 TCP 连接并双向转发
-- 远程访问（公网）：`remote_tunnel.py` 起 `ssh -tt -R 80:127.0.0.1:<端口>` 反向隧道（serveo.net / localhost.run / pinggy.io，失败自动切换，最后用内置 cloudflared），从输出解析 `https://…` 公网地址；`ReverseServer.access_token` 校验公网代理请求（`X-Forwarded-For`/`CF-Connecting-Ip` 等）的 `?k=` 令牌，缺失即 HTTP 403 / WS 1008；页面 JS 从 URL 取 `k` 存 sessionStorage 并拼到 `wss://…/ws?k=`
+- 远程访问（公网）：`remote_tunnel.py` 起 `ssh -tt -F NUL -R 80:127.0.0.1:<端口>` 反向隧道（serveo.net → pinggy.io → localhost.run，serveo 443 兜底，最后用内置 cloudflared），独立读线程从输出解析 `https://…` 公网地址；内置 `vendor/ssh/ssh.exe`、`ssh-keygen.exe`（`_MEIPASS/ssh/`），首次自动生成专用 `tunnel_ed25519` 密钥；`ReverseServer.access_token` 校验公网代理请求（`X-Forwarded-For`/`CF-Connecting-Ip` 等）的 `?k=` 令牌，缺失即 HTTP 403 / WS 1008；页面 JS 从 URL 取 `k` 存 sessionStorage 并拼到 `wss://…/ws?k=`
 - 打包版在 150% DPI 屏幕下按可用区域缩放窗口，内容区可滚动
+- **Win11 蓝牙可发现性**：设置 → 蓝牙和其他设备 → 设备 → 「蓝牙设备发现」默认「默认」会隐藏非常见设备，需改为「**高级**」（对应 `HKCU\Software\Microsoft\Windows\CurrentVersion\Bluetooth\AdvancedDiscoveryMode=1`）；同时确认「更多蓝牙设置 → 允许蓝牙设备查找此电脑」已勾选
