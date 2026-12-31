@@ -776,6 +776,9 @@ class CastPage(QWidget):
         title = p.get("title") or ""
         if title:
             self.now_label.setText(f"电视正在播放：{title}")
+        else:
+            # 电视已停止（cast_control('stop') 会推空 dict）→ 清掉“正在播放”
+            self.now_label.setText("")
 
     # ------------------------------------------------------------------ 二维码
     def _set_qr(self, url: str):

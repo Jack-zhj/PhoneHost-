@@ -354,6 +354,25 @@ def _make_handler(srv: "CastServer"):
         def log_message(self, fmt, *args):  # noqa: A003
             pass
 
+        def handle(self):
+            # 电视/手机浏览器经常在服务端还在读请求时就断开连接 → 吞掉 WinError 10053/10054，别刷整段 traceback
+            try:
+                super().handle()
+            except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, TimeoutError):
+                self.close_connection = True
+
+        def handle_one_request(self):  # noqa: N802
+            try:
+                super().handle_one_request()
+            except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, TimeoutError):
+                self.close_connection = True
+
+        def finish(self):
+            try:
+                super().finish()
+            except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError, OSError):
+                pass
+
         # ---------- 响应 ----------
         def _send(self, code: int, body: bytes = b"", ctype: str = "text/plain; charset=utf-8",
                   extra: Optional[Dict[str, str]] = None, head: bool = False):
@@ -1138,6 +1157,7 @@ class CastServer:
                     "id": ip, "ip": ip, "name": rec.get("name") or ip,
                     "kind": rec.get("kind") or "dlna",
                     "st": list(rec.get("st") or []),
+                    "location": rec.get("location") or "",
                     "model": rec.get("model") or "",
                     "desc": rec.get("desc") or {},
                 })
@@ -1370,6 +1390,11 @@ class CastServer:
         """读渲染器设备描述，解析 AVTransport / RenderingControl 的 controlURL 与其 SCPD 动作。"""
         out: Dict[str, Any] = {"avt": "", "rc": "", "actions": {}, "base": ""}
         loc = dev.get("location") or ""
+        if not loc:
+            # device_list() 早期版本没带 location：按 IP 回查内部记录
+            with self._lock:
+                rec = self._devices.get(dev.get("ip") or "")
+                loc = (rec or {}).get("location") or ""
         if not loc:
             return out
         try:
@@ -1662,12 +1687,25 @@ class CastServer:
         elif act in ("next", "prev"):
             ok, detail = self._soap_post(avt, "urn:schemas-upnp-org:service:AVTransport:1",
                                          "Next" if act == "next" else "Previous", {"InstanceID": "0"})
+            if not ok:
+                # 真机实测：TCL 等电视对 Next/Previous 返回 SOAP Fault（无播放列表/只支持单文件），
+                # 不把原始 XML 抛给界面，给一句能看懂的提示
+                return {"ok": False, "error": ("电视不支持“下一集”" if act == "next" else "电视不支持“上一集”")
+                        + "（当前是单个视频，没有播放列表）", "soap_fault": True}
         elif act == "position":
             ok, detail = self._soap_post(avt, "urn:schemas-upnp-org:service:AVTransport:1", "GetPositionInfo",
                                          {"InstanceID": "0"})
             if ok:
-                return {"ok": True, "position": _parse_clock(_soap_value(detail, "RelTime")),
-                        "duration": _parse_clock(_soap_value(detail, "TrackDuration"))}
+                pos = _parse_clock(_soap_value(detail, "RelTime"))
+                dur = _parse_clock(_soap_value(detail, "TrackDuration"))
+                with self._session_lock:
+                    if self._session:
+                        self._session["position"] = pos
+                        if dur:
+                            self._session["duration"] = dur
+                        self._session["updated"] = time.time()
+                return {"ok": True, "position": pos, "duration": dur}
+            return {"ok": False, "error": "读取播放进度失败：" + _friendly_soap_error(detail)}
         else:
             return {"ok": False, "error": f"未知操作：{action}"}
         if act in ("play", "pause", "stop"):
@@ -1676,8 +1714,20 @@ class CastServer:
                     self._session["paused"] = (act == "pause")
                     if act == "stop":
                         self._session["position"] = 0
+                        self._session["stopped"] = True
+                    else:
+                        self._session["stopped"] = False
                     self._session["updated"] = time.time()
-        return {"ok": ok, "error": ("" if ok else str(detail)[:160])}
+            if act == "stop" and ok:
+                # 停止后清空“正在播放”会话，避免界面还显示上一条视频在播
+                with self._session_lock:
+                    self._session = None
+                if self.on_progress:
+                    try:
+                        self.on_progress({})
+                    except Exception:  # noqa: BLE001
+                        pass
+        return {"ok": ok, "error": ("" if ok else _friendly_soap_error(detail))}
 
     # ------------------------------------------------------------------ adb 电视控制
     def adb_connect(self, address: str) -> Tuple[bool, str]:
@@ -1839,6 +1889,42 @@ def _soap_value(xml: str, tag: str) -> str:
         return ""
 
 
+_UPNP_ERRORS = {
+    "401": "操作无效",
+    "402": "参数无效",
+    "501": "电视处理失败",
+    "600": "参数越界",
+    "601": "参数不在范围内",
+    "701": "当前状态不允许这个操作（比如电视还没开始播放）",
+    "702": "不支持的切换",
+    "705": "电视播放器被占用",
+    "710": "电视不支持拖动进度（Seek）",
+    "711": "拖动目标超出视频时长",
+    "712": "电视不支持这个播放模式",
+    "714": "电视无法执行该操作",
+    "716": "电视找不到资源",
+    "717": "电视不支持这个播放速度",
+    "718": "播放会话无效（重新投屏一次）",
+}
+
+
+def _friendly_soap_error(detail: str) -> str:
+    """把电视返回的 SOAP Fault 原文（<s:Envelope…UPnPError…>）转成一句人话；普通错误原样截断。"""
+    txt = str(detail or "")
+    m = re.search(r"<(?:\w+:)?errorCode>\s*(\d+)\s*</(?:\w+:)?errorCode>", txt)
+    if m:
+        code = m.group(1)
+        desc = _UPNP_ERRORS.get(code) or _soap_value(txt, "errorDescription") or "电视拒绝了该操作"
+        if desc and not re.search(r"[\u4e00-\u9fff]", desc):
+            desc = f"电视返回错误 {code}：{desc}"
+        else:
+            desc = f"{desc}（错误码 {code}）"
+        return desc
+    if "UPnPError" in txt or "<s:Fault" in txt or "Fault" in txt[:200]:
+        return "电视拒绝了该操作"
+    return txt[:160]
+
+
 def _parse_clock(text: str) -> int:
     """UPnP 时间 '0:01:23' / '00:01:23.500' → 秒。"""
     if not text:
@@ -1935,6 +2021,15 @@ video{width:100%;border-radius:12px;background:#000;max-height:46vh}
 .toast{position:fixed;left:50%;bottom:84px;transform:translateX(-50%);background:rgba(12,16,23,.92);padding:9px 15px;border-radius:12px;border:1px solid rgba(255,255,255,.12);font-size:13px;display:none;z-index:50;max-width:86vw;text-align:center;line-height:1.6}
 .bar{position:fixed;left:0;right:0;bottom:0;background:rgba(10,13,18,.95);border-top:1px solid #1c2532;padding:8px 12px;display:flex;gap:8px;align-items:center;backdrop-filter:blur(12px);flex-wrap:wrap}
 .bar .t{flex:1;font-size:12px;color:#a9b8cb;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:120px}
+.bar button{flex:none;white-space:nowrap}
+#barPos{flex:none;white-space:nowrap;font-size:11px}
+/* 手机窄屏：底栏一行放得下（标题可省略，按钮不换行；进度条贴底栏顶部绝对定位，不再单独占一行） */
+.bar .prog{position:absolute;left:0;right:0;top:0;margin:0;border-radius:0}
+@media (max-width:560px){
+  .bar{gap:5px;padding:12px 8px 6px;flex-wrap:nowrap}
+  .bar .t{min-width:0;font-size:11px}
+  .bar button{padding:7px 9px;font-size:12px}
+}
 .prog{height:4px;background:#1c2532;border-radius:2px;overflow:hidden;flex:0 0 100%;margin-bottom:6px}
 .prog>i{display:block;height:100%;width:0;background:linear-gradient(90deg,#4f8ef7,#7ee2b8);transition:width .4s}
 .muted{color:#7f8fa3;font-size:12px;line-height:1.65}
@@ -2301,10 +2396,24 @@ function poll(){
       var pct=n.duration?Math.min(100,Math.round(n.position/n.duration*100)):0;
       $('barProg').style.width=pct+'%';
       $('barPos').textContent=(n.paused?'已暂停 · ':'')+fmtD(n.position)+(n.duration?' / '+fmtD(n.duration):'');
-    } else if(!SEL.lib && !SEL.push){ $('barTxt').textContent='未在播放'; $('barProg').style.width='0'; $('barPos').textContent=''; }
+    } else {
+      // 电视已停止（或会话被清空）→ 复位底栏，不再残留「正在播放」
+      $('barTxt').textContent='未在播放'; $('barProg').style.width='0'; $('barPos').textContent='';
+      $('barPlay').textContent='▶'; pausedUI=false;
+    }
   }).catch(function(){ st.classList.add('off'); st.textContent='连接不到电脑端服务'; });
 }
 poll(); loadDev(); setInterval(poll, 2000);
+// DLNA 投屏时电脑端拿不到电视进度 → 轮询时顺手读一次电视进度，让进度条/时间跟着走
+setInterval(function(){
+  if(!window.__lastNow || !window.__lastNow.device || !window.__lastNow.control) return;
+  ctl('position').then(function(r){
+    if(!r||!r.ok) return;
+    var n=window.__lastNow; if(!n) return;
+    if(r.duration) n.duration=r.duration;
+    n.position=r.position||0;
+  });
+}, 2100);
 window.__cast={state:function(){return {sel:SEL,cur:cur,ctl:ctlSerial};}};
 })();
 </script></body></html>"""

@@ -39,8 +39,14 @@
 
 - 投屏控制页与 CastServer 同端口（8654），电脑端启动投屏服务后保持该页签程序运行即可；停止服务后手机端「投屏」按钮仍可打开页面但会提示「电脑端未启动投屏服务」
 - 未发现真实 DLNA 渲染器时投屏会明确报错「没有发现可投屏的电视（DLNA 渲染器）」，此时可用电视自身媒体应用拉取本机媒体库，或改用 adb 遥控
-- 本机无真实电视可测：DLNA 媒体库被电视发现、UPnP 投屏实机行为、DIAL 兜底、adb 实机连接需在真实电视上验证（已在代码中按标准协议实现并做本地协议自测）
-- **exe 校验（v0.6.4 最新）**：`dist/手机主机管家.exe` 为 **80,954,883 字节**，SHA256 `124faabc1ebd22973ab3df76129fd0ef6081f13c94fa79d5c055606051eccd1f`；在云电脑上执行 `certutil -hashfile 手机主机管家.exe SHA256` 应得到完全相同的值，大小不对就是没拷完整
+- **真机实测（v0.6.4，手机 vivo V2353DA + 电视 TCL 55C78-F04F）**：
+  - 手机控制电脑：USB 打开调试后，从手机桌面重开「手机控制电脑」App，2 秒内经 Wi-Fi 自动发现连上电脑，手机横屏铺满镜像出电脑桌面；adb `input tap/swipe` 注入手机触摸屏 → 电脑端注入器收到 `click (906,560)`、拖拽 `mouse_down/move×16/mouse_up`，画面帧率约 14fps / 72ms 一帧
+  - 电视投屏：发现 TCL（`192.168.1.5`，`MediaRenderer`）→ 手机 App 顶部下拉出工具栏 → 点「投屏」→ 媒体库 → 选中视频 → 「用电视播放选中」，电视开始播放测试视频；手机底栏暂停/继续/停止、进度条拖动、音量/静音/Seek、停止后底栏复位「未在播放」全部正常
+  - 真机才暴露并已修复的 bug：SSDP 记录的渲染器 `location` 没带进 `device_list()`，导致 `_resolve_renderer_services` 解析不到 controlURL（TCL 的真实路径是 `49152/_urn:schemas-upnp-org:service:AVTransport_control` 相对路径，不是 `/AVTransport/control`）→ 投屏报「电视不接受播放指令」；修复后 `cast_file` 0.27s 成功
+  - TCL 55C78 对 `Next/Previous` 返回 SOAP Fault（单文件无播放列表）→ 已改成友好提示「电视不支持“下一集”（当前是单个视频，没有播放列表）」，不再把 SOAP XML 抛给界面；`stop` 后清空播放会话，底栏不再残留「正在播放」
+  - 投屏页底栏在手机窄屏下改为单行（按钮不折行、进度条贴顶），进度条每 ~2s 读一次电视 `GetPositionInfo`
+- 电视作为 DLNA 客户端主动搜 `PhoneHost Media Server` 浏览播放、Android 电视 adb 遥控，需电视端打开对应应用/ADB 调试后人工确认（电脑端 adb 连 TCL 未开启网络 ADB）
+- **exe 校验（v0.6.4 最新）**：`dist/手机主机管家.exe` 为 **80,958,008 字节**，SHA256 `be48f2017e7e02ce5b51fd3657e3d6d5183c56397fc3bebe004481accb5c958c`；在云电脑上执行 `certutil -hashfile 手机主机管家.exe SHA256` 应得到完全相同的值，大小不对就是没拷完整
 
 ### v0.6.3 · 公网隧道低延迟 + 阿里云电脑 exe 校验
 
