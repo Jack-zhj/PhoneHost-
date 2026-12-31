@@ -8,7 +8,7 @@ from typing import Any, Dict
 
 APP_NAME = "PhoneHost"
 APP_TITLE = "手机主机管家"
-APP_VERSION = "0.6.4"
+APP_VERSION = "0.6.5"
 
 
 def config_dir() -> str:
@@ -42,6 +42,11 @@ DEFAULTS: Dict[str, Any] = {
     "reverse_remote": False,
     "cast_autoscan": True,
     "cast_dirs": [],
+    "scrcpy_fullscreen": True,
+    "scrcpy_wide": False,
+    "scrcpy_borderless": True,
+    "cast_autofill": True,
+    "cast_fill_mode": "crop",
 }
 
 

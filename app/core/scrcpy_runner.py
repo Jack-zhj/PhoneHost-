@@ -25,6 +25,20 @@ class ScrcpyOptions:
     record_path: str = ""        # 录屏文件
     no_audio: bool = True
     extra: List[str] = field(default_factory=list)  # 追加自定义参数
+    # ---- 全屏 / 宽屏适配（按电脑屏幕分辨率） ----
+    fullscreen: bool = False            # -f 启动即全屏铺满电脑屏幕
+    window_borderless: bool = False     # --window-borderless 无边框
+    always_on_top: bool = False         # --always-on-top 窗口置顶
+    display_orientation: int = 0        # --display-orientation 90 = 手机画面按横屏显示
+    capture_orientation: str = ""       # --capture-orientation 例如 "@90"
+    window_width: int = 0               # 非全屏时按电脑屏幕分辨率定窗口尺寸
+    window_height: int = 0
+    window_x: int = 0
+    window_y: int = 0
+    window_title: str = ""
+    new_display: str = ""               # --new-display=WxH/dpi 虚拟显示（按电脑分辨率扩展桌面式宽屏）
+    start_app: str = ""                 # --start-app=+?pkg
+    keep_active: bool = False           # --keep-active
 
     def to_args(self) -> List[str]:
         args: List[str] = []
@@ -44,8 +58,98 @@ class ScrcpyOptions:
             args += ["--record", self.record_path]
         if self.no_audio:
             args.append("--no-audio")
+        if self.fullscreen:
+            args.append("--fullscreen")
+        if self.window_borderless:
+            args.append("--window-borderless")
+        if self.always_on_top:
+            args.append("--always-on-top")
+        if self.display_orientation:
+            args += ["--display-orientation", str(self.display_orientation)]
+        if self.capture_orientation:
+            args += ["--capture-orientation", self.capture_orientation]
+        if self.window_width > 0:
+            args += ["--window-width", str(self.window_width)]
+        if self.window_height > 0:
+            args += ["--window-height", str(self.window_height)]
+        if self.window_width > 0 or self.window_height > 0:
+            args += ["--window-x", str(max(0, self.window_x))]
+            args += ["--window-y", str(max(0, self.window_y))]
+        if self.window_title:
+            args += ["--window-title", self.window_title]
+        if self.new_display:
+            args.append(f"--new-display={self.new_display}")
+        if self.start_app:
+            args.append(f"--start-app={self.start_app}")
+        if self.keep_active:
+            args.append("--keep-active")
         args += self.extra
         return args
+
+
+def primary_screen_size() -> tuple:
+    """电脑主显示器物理分辨率（像素），失败时退回 1920x1080。
+
+    Qt 在 150% 缩放的 Windows 上给的是逻辑尺寸（1280x720），这里用 Win32
+    EnumDisplaySettingsW 取真实像素，保证 scrcpy 全屏/窗口按电脑屏幕分辨率对齐。
+    """
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class DEVMODEW(ctypes.Structure):
+                _fields_ = [
+                    ("dmDeviceName", wintypes.WCHAR * 32),
+                    ("dmSpecVersion", wintypes.WORD),
+                    ("dmDriverVersion", wintypes.WORD),
+                    ("dmSize", wintypes.WORD),
+                    ("dmDriverExtra", wintypes.WORD),
+                    ("dmFields", wintypes.DWORD),
+                    ("dmPositionX", ctypes.c_long),
+                    ("dmPositionY", ctypes.c_long),
+                    ("dmDisplayOrientation", wintypes.DWORD),
+                    ("dmDisplayFixedOutput", wintypes.DWORD),
+                    ("dmColor", ctypes.c_short),
+                    ("dmDuplex", ctypes.c_short),
+                    ("dmYResolution", ctypes.c_short),
+                    ("dmTTOption", ctypes.c_short),
+                    ("dmCollate", ctypes.c_short),
+                    ("dmFormName", wintypes.WCHAR * 32),
+                    ("dmLogPixels", wintypes.WORD),
+                    ("dmBitsPerPel", wintypes.DWORD),
+                    ("dmPelsWidth", wintypes.DWORD),
+                    ("dmPelsHeight", wintypes.DWORD),
+                    ("dmDisplayFlags", wintypes.DWORD),
+                    ("dmDisplayFrequency", wintypes.DWORD),
+                    ("dmICMMethod", wintypes.DWORD),
+                    ("dmICMIntent", wintypes.DWORD),
+                    ("dmMediaType", wintypes.DWORD),
+                    ("dmDitherType", wintypes.DWORD),
+                    ("dmReserved1", wintypes.DWORD),
+                    ("dmReserved2", wintypes.DWORD),
+                    ("dmPanningWidth", wintypes.DWORD),
+                    ("dmPanningHeight", wintypes.DWORD),
+                ]
+
+            user32 = ctypes.windll.user32
+            dm = DEVMODEW()
+            dm.dmSize = ctypes.sizeof(DEVMODEW)
+            # ENUM_CURRENT_SETTINGS = -1
+            if user32.EnumDisplaySettingsW(None, 0xFFFFFFFF, ctypes.byref(dm)):
+                if dm.dmPelsWidth > 0 and dm.dmPelsHeight > 0:
+                    return int(dm.dmPelsWidth), int(dm.dmPelsHeight)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        from PyQt5.QtWidgets import QApplication
+        scr = QApplication.primaryScreen()
+        if scr is not None:
+            g = scr.geometry()
+            return int(g.width()), int(g.height())
+    except Exception:  # noqa: BLE001
+        pass
+    return 1920, 1080
 
 
 class ScrcpyRunner:

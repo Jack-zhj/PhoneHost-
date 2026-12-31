@@ -13,11 +13,15 @@
 """
 from __future__ import annotations
 
+import hashlib
 import http.server
 import json
 import os
 import re
+import shutil
 import socket
+import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -61,6 +65,9 @@ _MIME = {
 
 
 # ------------------------------------------------------------------ 小工具
+CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+
+
 def _is_ip(s: str) -> bool:
     try:
         if not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", s or ""):
@@ -459,6 +466,17 @@ def _make_handler(srv: "CastServer"):
                     return self._api_adb(body, "launch", head)
                 if path == "/cast/api/adb/key":
                     return self._api_adb(body, "key", head)
+                if path == "/cast/api/adb/storage":
+                    serial = str((qs.get("serial") or [""])[0])
+                    return self._json(srv.adb_storage(serial), head=head)
+                if path == "/cast/api/adb/uninstall":
+                    return self._api_adb(body, "uninstall", head)
+                if path == "/cast/api/adb/clearcache":
+                    return self._api_adb(body, "clearcache", head)
+                if path == "/cast/api/adb/cleardata":
+                    return self._api_adb(body, "cleardata", head)
+                if path == "/cast/api/adb/install":
+                    return self._api_adb(body, "install", head)
                 if path == "/cast/api/play/quiet":
                     return self._json({"ok": True}, head=head)
                 return self._send(404, b"not found", head=head)
@@ -726,10 +744,15 @@ def _make_handler(srv: "CastServer"):
                                          filename=str(tr.get("name") or ""), mime=str(tr.get("type") or "video/mp4"))
                 tr["dlna"] = True
                 url = f"{srv._base}/cast/dlna/{it['id']}/{urllib.parse.quote(it['filename'])}"
+                srv.apply_fill_config(msg.get("fill_mode"), msg.get("fill_enabled"))
                 target = str(msg.get("device") or "").strip()
-                res = srv.cast_file(it, target=target)
+                it, note = srv.maybe_fit(it, target)
+                url = f"{srv._base}/cast/dlna/{it['id']}/{urllib.parse.quote(it['filename'])}"
+                res = srv.cast_file(it, target=target, fit=False, fit_note=note)
                 res["url"] = url
                 res["title"] = it["title"]
+                if note:
+                    res["fit"] = note
                 return self._json(res, head=head)
             if op == "stop":
                 srv.report_stop()
@@ -738,12 +761,19 @@ def _make_handler(srv: "CastServer"):
 
         def _api_play(self, body: Optional[bytes], head: bool):
             msg = self._body_json(body)
+            srv.apply_fill_config(msg.get("fill_mode"), msg.get("fill_enabled"))
             mid = str(msg.get("id") or "").strip()
             it = srv.library.find(mid)
             if it is None:
                 return self._json({"ok": False, "error": "媒体库里没有这个文件"}, code=404, head=head)
-            res = srv.cast_file(it, target=str(msg.get("device") or "").strip())
+            target = str(msg.get("device") or "").strip()
+            it, note = srv.maybe_fit(it, target)
+            res = srv.cast_file(it, target=target, fit=False, fit_note=note)
             res["title"] = it.get("title") or it["filename"]
+            if note:
+                res["fit"] = note
+            res["fill_mode"] = srv.fill_mode
+            res["fill_enabled"] = srv.fill_enabled
             return self._json(res, head=head)
 
         def _api_ctl(self, body: Optional[bytes], head: bool):
@@ -767,6 +797,20 @@ def _make_handler(srv: "CastServer"):
             if what == "key":
                 ok, err = srv.adb_key(serial, str(msg.get("key") or ""))
                 return self._json({"ok": ok, "error": err}, head=head)
+            if what == "uninstall":
+                ok, err = srv.adb_uninstall(serial, str(msg.get("pkg") or ""))
+                return self._json({"ok": ok, "error": err, "pkg": str(msg.get("pkg") or "")}, head=head)
+            if what == "clearcache":
+                if "all" in msg and not msg.get("pkg"):
+                    return self._json(srv.adb_trim_all_caches(serial), head=head)
+                return self._json(srv.adb_clear_cache(serial, str(msg.get("pkg") or "")), head=head)
+            if what == "cleardata":
+                return self._json(srv.adb_clear_data(serial, str(msg.get("pkg") or "")), head=head)
+            if what == "install":
+                gid = str(msg.get("grantId") or "")
+                if gid:
+                    return self._json(srv.adb_install_staged(serial, gid), head=head)
+                return self._json(srv.adb_install(serial, str(msg.get("path") or "")), head=head)
             return self._json({"ok": False, "error": "未知操作"}, code=400, head=head)
 
     return Handler
@@ -809,6 +853,9 @@ class CastServer:
         self._adb = Adb()
         self._adb_ready = threading.Event()
         self._adb_ready.set()
+        self._self_pkg = "com.phonehost.remote"
+        self.fill_mode = "crop"        # 电视全屏适配模式：crop(裁剪铺满) / blur(模糊背景) / stretch(拉伸) / off(关闭)
+        self.fill_enabled = True
 
     # ------------------------------------------------------------------ 生命周期
     def start(self) -> bool:
@@ -1554,16 +1601,217 @@ class CastServer:
         except Exception as e:  # noqa: BLE001
             return False, str(e)
 
-    def cast_file(self, it: Dict[str, Any], target: str = "") -> Dict[str, Any]:
+    def apply_fill_config(self, mode: Any = None, enabled: Any = None) -> None:
+        m = str(mode or "").strip()
+        if m in ("crop", "blur", "stretch", "off"):
+            self.fill_mode = m
+            if m == "off":
+                self.fill_enabled = False
+        if enabled is not None:
+            self.fill_enabled = bool(enabled) and self.fill_mode != "off"
+
+    def maybe_fit(self, it: Dict[str, Any], target: str = "") -> Tuple[Dict[str, Any], str]:
+        """按电视分辨率做全屏适配，返回 (媒体条目, 说明)。"""
+        if not self.fill_enabled or str(it.get("kind") or "video") != "video":
+            return it, ""
+        dev = self._pick_renderer(target)
+        if dev is None:
+            return it, ""
+        try:
+            it2, note = self.fit_video_to_tv(it, dev)
+            if it2 is not None:
+                return it2, note
+        except Exception as e:  # noqa: BLE001
+            self._emit(f"## 自动全屏适配跳过：{e}")
+        return it, ""
+
+    def cast_file(self, it: Dict[str, Any], target: str = "", fit: bool = True,
+                  fit_note: str = "") -> Dict[str, Any]:
         """让电视（选中的 DLNA 渲染器）播放媒体库里的某个文件。"""
         dev = self._pick_renderer(target)
         if dev is None:
             return {"ok": False, "error": "没有发现可投屏的电视（DLNA 渲染器）"}
+        if fit:
+            # 视频投到电视前：按电视屏幕比例自动做「全屏适配」（ffmpeg 可用时）
+            it, fit_note = self.maybe_fit(it, target)
         url = f"{self._base}/cast/dlna/{it['id']}/{urllib.parse.quote(it['filename'])}"
-        return self._cast_to_renderer(dev, url, it.get("title") or it["filename"], it)
+        res = self._cast_to_renderer(dev, url, it.get("title") or it["filename"], it, fit_note=fit_note)
+        if fit_note:
+            res["fit"] = fit_note
+        return res
+
+    # ------------------------------------------------------------------ 电视全屏适配（ffmpeg）
+    _TEMP_FIT: Dict[str, Tuple[float, int, str]] = {}
+
+    @staticmethod
+    def find_ffmpeg() -> str:
+        """查找本机可用的 ffmpeg.exe（环境变量 / 程序目录 / PATH / 常见工具目录）。"""
+        cands: List[str] = []
+        env = os.environ.get("PHONEHOST_FFMPEG")
+        if env:
+            cands.append(env)
+        if getattr(sys, "frozen", False):
+            base = getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
+            cands.append(os.path.join(base, "ffmpeg", "ffmpeg.exe"))
+            cands.append(os.path.join(os.path.dirname(sys.executable), "ffmpeg", "ffmpeg.exe"))
+        here = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        cands.append(os.path.join(here, "vendor", "ffmpeg", "ffmpeg.exe"))
+        cands.append(os.path.join(here, "vendor", "ffmpeg", "bin", "ffmpeg.exe"))
+        w = shutil.which("ffmpeg")
+        if w:
+            cands.append(w)
+        local = os.environ.get("LOCALAPPDATA", "")
+        if local:
+            cands.append(os.path.join(local, "Microsoft", "WinGet", "Links", "ffmpeg.exe"))
+        cands += [
+            r"C:\ffmpeg\bin\ffmpeg.exe", r"C:\ffmpeg\ffmpeg.exe",
+            r"D:\ffmpeg\bin\ffmpeg.exe", r"D:\yt-dlp-toolkit\ffmpeg.exe",
+        ]
+        for c in cands:
+            try:
+                if c and os.path.isfile(c):
+                    return c
+            except OSError:
+                continue
+        return ""
+
+    def tv_resolution(self, dev: Optional[Dict[str, Any]]) -> Tuple[int, int]:
+        """电视分辨率：优先用已连接的 adb 读 wm size，否则按 1920×1080（16:9）。"""
+        if dev and dev.get("ip"):
+            try:
+                for d in self._adb.online_devices():
+                    if str(d.serial).split(":")[0] == dev["ip"]:
+                        rc, out, _ = self._adb.run(["shell", "wm", "size"], timeout=6, serial=d.serial)
+                        m = re.search(r"(\d+)x(\d+)", out or "")
+                        if rc == 0 and m:
+                            w, h = int(m.group(1)), int(m.group(2))
+                            if w > 0 and h > 0:
+                                return w, h
+            except Exception:  # noqa: BLE001
+                pass
+        return 1920, 1080
+
+    def _probe_video(self, ffmpeg: str, path: str) -> Dict[str, Any]:
+        """用 ffmpeg -i 解析视频宽高 / 显示宽高比 / 时长 / 是否有音轨。"""
+        try:
+            p = subprocess.run([ffmpeg, "-hide_banner", "-i", path],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20,
+                               **({"creationflags": CREATE_NO_WINDOW, "stdin": subprocess.DEVNULL}
+                                  if os.name == "nt" else {"stdin": subprocess.DEVNULL}))
+            txt = (p.stderr or b"").decode("utf-8", "replace") + (p.stdout or b"").decode("utf-8", "replace")
+        except Exception:  # noqa: BLE001
+            return {}
+        info: Dict[str, Any] = {"audio": False}
+        m = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", txt)
+        if m:
+            info["duration"] = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+        mv = re.search(r"Stream #\d+:\d+[^\n]*Video:[^\n]*?(\d{2,5})x(\d{2,5})(?:[^\n]*?\[SAR (\d+):(\d+) DAR (\d+):(\d+)\])?", txt)
+        if not mv:
+            return {}
+        w, h = int(mv.group(1)), int(mv.group(2))
+        if mv.group(3) and mv.group(4) and mv.group(5) and mv.group(6):
+            # 有 DAR（显示宽高比）时按 DAR 计算，兼容非方形像素
+            dar = int(mv.group(5)) / max(1.0, float(mv.group(6)))
+        else:
+            dar = w / max(1.0, float(h))
+        info.update({"w": w, "h": h, "aspect": dar})
+        info["audio"] = bool(re.search(r"Stream #\d+:\d+[^\n]*Audio:", txt))
+        return info
+
+    def fit_video_to_tv(self, it: Dict[str, Any], dev: Optional[Dict[str, Any]]) -> Tuple[Optional[Dict[str, Any]], str]:
+        """把与电视屏幕比例不一致的视频做成「全屏适配」版本，返回 (新媒体条目, 说明)。
+
+        - 比例已一致（误差 < 3%）→ 直接用原文件；
+        - 横屏且比电视更宽（如 2.35:1 电影）→ 裁剪两侧铺满电视屏幕（重编码，短片段）；
+        - 竖屏/更窄（如 4:3、9:16）→ 模糊背景铺满 + 中间完整显示（不裁内容）；
+        - 长视频（> 3 分钟）→ 用无损 remux 改显示宽高比（瞬间完成，电视自动拉伸铺满）。
+        """
+        src = str(it.get("path") or "")
+        if not src or not os.path.isfile(src):
+            return None, ""
+        ff = self.find_ffmpeg()
+        if not ff:
+            return None, ""
+        info = self._probe_video(ff, src)
+        if not info or not info.get("w"):
+            return None, ""
+        va = float(info["aspect"])
+        tv_w, tv_h = self.tv_resolution(dev)
+        tv_a = tv_w / max(1.0, float(tv_h))
+        if abs(va - tv_a) / tv_a < 0.03:
+            return None, ""
+        # 目标输出分辨率（长边不超过 1920，保证电视端流畅 & 编码快）
+        if tv_w >= tv_h:
+            W = min(tv_w, 1920)
+            H = int(round(W / tv_a / 2.0) * 2)
+        else:
+            H = min(tv_h, 1920)
+            W = int(round(H * tv_a / 2.0) * 2)
+        W, H = max(16, W), max(16, H)
+        dur = float(info.get("duration") or 0)
+        mode = str(self.fill_mode or "crop")
+        long_video = dur > 180.0
+        if long_video or mode == "stretch":
+            action = "stretch"
+        elif va >= tv_a:
+            action = "crop"
+        else:
+            action = "blur"
+        fit_dir = os.path.join(os.path.dirname(self.staging.tmp_dir), "phonehost_cast_fit")
+        os.makedirs(fit_dir, exist_ok=True)
+        key_src = f"{src}|{os.path.getsize(src)}|{int(os.path.getmtime(src))}|{W}x{H}|{action}"
+        key = hashlib.md5(key_src.encode("utf-8", "replace")).hexdigest()[:20]
+        out_path = os.path.join(fit_dir, f"fit_{key}.mp4")
+        if not os.path.isfile(out_path) or os.path.getsize(out_path) < 1024:
+            if action == "crop":
+                vf = (f"scale={W}:{H}:force_original_aspect_ratio=increase,"
+                      f"crop={W}:{H},setsar=1")
+                cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", src, "-vf", vf,
+                       "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+                       "-c:a", "copy", "-movflags", "+faststart", out_path]
+            elif action == "blur":
+                vf = (f"[0:v]split=2[bg][fg];"
+                      f"[bg]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},boxblur=24:4[bg2];"
+                      f"[fg]scale={W}:{H}:force_original_aspect_ratio=decrease[fg2];"
+                      f"[bg2][fg2]overlay=(W-w)/2:(H-h)/2,setsar=1[outv]")
+                cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", src,
+                       "-filter_complex", vf, "-map", "[outv]", "-map", "0:a?",
+                       "-c:v", "libx264", "-preset", "veryfast", "-crf", "22", "-pix_fmt", "yuv420p",
+                       "-c:a", "copy", "-movflags", "+faststart", out_path]
+            else:  # stretch: 无损 remux，仅改显示宽高比（播放器/电视自动拉伸铺满）
+                cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-i", src,
+                       "-c", "copy", "-aspect", f"{W}:{H}", "-movflags", "+faststart", out_path]
+            try:
+                p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=900,
+                                   **({"creationflags": CREATE_NO_WINDOW, "stdin": subprocess.DEVNULL}
+                                      if os.name == "nt" else {"stdin": subprocess.DEVNULL}))
+                if p.returncode != 0 or not os.path.isfile(out_path) or os.path.getsize(out_path) < 1024:
+                    err = (p.stderr or b"").decode("utf-8", "replace")[-160:]
+                    self._emit(f"## 自动全屏适配失败：{err or 'ffmpeg 返回错误'}")
+                    try:
+                        if os.path.isfile(out_path):
+                            os.remove(out_path)
+                    except OSError:
+                        pass
+                    return None, ""
+            except Exception as e:  # noqa: BLE001
+                self._emit(f"## 自动全屏适配失败：{e}")
+                return None, ""
+        title = str(it.get("title") or "视频")
+        try:
+            it2 = self.library.publish(out_path, title + "（全屏）", kind="video",
+                                       filename=os.path.splitext(os.path.basename(out_path))[0] + ".mp4",
+                                       mime="video/mp4")
+        except Exception:  # noqa: BLE001
+            return None, ""
+        label = {"crop": "裁剪铺满", "blur": "模糊背景铺满", "stretch": "拉伸铺满（无损快速）"}.get(action, action)
+        note = f"已按电视 {tv_w}×{tv_h} 自动全屏适配：{label}"
+        if action != "stretch":
+            note += f" → {W}×{H}"
+        return it2, note
 
     def _cast_to_renderer(self, dev: Dict[str, Any], url: str, title: str,
-                          it: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                          it: Optional[Dict[str, Any]] = None, fit_note: str = "") -> Dict[str, Any]:
         svc = self._resolve_renderer_services(dev)
         ctls = [c for c in (svc.get("avt"), self._avt_control_url(dev)) if c]
         # 去重保序
@@ -1603,7 +1851,8 @@ class CastServer:
             with self._session_lock:
                 self._session = {"title": title, "url": url, "device": dev.get("name") or dev["ip"],
                                  "control": used, "ip": dev["ip"], "updated": time.time(),
-                                 "position": 0, "duration": 0, "paused": False}
+                                 "position": 0, "duration": 0, "paused": False,
+                                 "fit": fit_note}
             if self.on_progress:
                 try:
                     self.on_progress(dict(self._session))
@@ -1617,7 +1866,8 @@ class CastServer:
             with self._session_lock:
                 self._session = {"title": title, "url": url, "device": dev.get("name") or dev["ip"],
                                  "control": "", "ip": dev["ip"], "updated": time.time(),
-                                 "position": 0, "duration": 0, "paused": False, "via": "dial"}
+                                 "position": 0, "duration": 0, "paused": False, "via": "dial",
+                                 "fit": fit_note}
             if self.on_progress:
                 try:
                     self.on_progress(dict(self._session))
@@ -1842,6 +2092,223 @@ class CastServer:
         rc, out, err = self._adb_run(serial, ["shell", "input", "keyevent", kc], timeout=8)
         return rc == 0, (out + err).strip()
 
+    # ------------------------------------------------------------------ 电视/设备管理（卸载 / 安装 / 清缓存）
+    @staticmethod
+    def _valid_pkg(pkg: str) -> str:
+        pkg = (pkg or "").strip()
+        if not re.fullmatch(r"[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+", pkg):
+            return ""
+        return pkg
+
+    def adb_storage(self, serial: str) -> Dict[str, Any]:
+        """读取设备存储与缓存占用（dumpsys diskstats + df /data）。"""
+        out_info: Dict[str, Any] = {"ok": False}
+        if not serial:
+            return {"ok": False, "error": "缺少设备序列号"}
+        rc, out, err = self._adb_run(serial, ["shell", "dumpsys", "diskstats"], timeout=10)
+        txt = out or ""
+        m = re.search(r"Data-Free:\s*(\d+)K\s*/\s*(\d+)K", txt)
+        if m:
+            free_k, total_k = int(m.group(1)), int(m.group(2))
+            out_info["free"] = free_k * 1024
+            out_info["total"] = total_k * 1024
+            out_info["used"] = max(0, (total_k - free_k) * 1024)
+        m = re.search(r"App Cache Size:\s*(\d+)", txt)
+        if m:
+            out_info["cache"] = int(m.group(1))
+        m = re.search(r"App Data Size:\s*(\d+)", txt)
+        if m:
+            out_info["app_data"] = int(m.group(1))
+        m = re.search(r"App Size:\s*(\d+)", txt)
+        if m:
+            out_info["app_size"] = int(m.group(1))
+        rc2, out2, _ = self._adb_run(serial, ["shell", "df", "/data"], timeout=8)
+        m = re.search(r"(\d+)\s+(\d+)\s+(\d+)\s+(\d+)%\s+/data", out2 or "")
+        if m:
+            out_info["df_free"] = int(m.group(3)) * 1024
+            out_info["df_total"] = int(m.group(2)) * 1024
+        rc3, out3, _ = self._adb_run(serial, ["shell", "vmstat"], timeout=8)
+        # vmstat 不适合直接换算，这里只用 free 内存做参考（可选）
+        out_info["ok"] = bool(out_info.get("total") or out_info.get("df_total"))
+        if not out_info["ok"]:
+            out_info["error"] = (out or err or "读取存储信息失败")[:200]
+        return out_info
+
+    def adb_uninstall(self, serial: str, pkg: str) -> Tuple[bool, str]:
+        pkg = self._valid_pkg(pkg)
+        if not serial:
+            return False, "缺少设备序列号"
+        if not pkg:
+            return False, "缺少 App 包名"
+        # 不能卸载系统关键应用 / 自己
+        if pkg in ("android", "com.android.systemui", "com.android.settings"):
+            return False, "这是系统关键应用，不能卸载"
+        try:
+            rc, out, err = self._adb_run(serial, ["uninstall", pkg], timeout=15)
+            text = (out + "\n" + err).strip()
+            ok = rc == 0 and ("Success" in text or "success" in text)
+            if not ok:
+                # 系统预装应用可尝试只对当前用户卸载
+                rc2, out2, err2 = self._adb_run(serial, ["shell", "pm", "uninstall", "--user", "0", pkg], timeout=15)
+                text2 = (out2 + "\n" + err2).strip()
+                ok = rc2 == 0 and ("Success" in text2 or "success" in text2)
+                text = text2 or text
+            return ok, ("" if ok else text[-200:])
+        except Exception as e:  # noqa: BLE001
+            return False, str(e)
+
+    def adb_trim_all_caches(self, serial: str) -> Dict[str, Any]:
+        """一键清理全部 App 缓存（pm trim-caches，部分机型不会立即释放）。"""
+        if not serial:
+            return {"ok": False, "error": "缺少设备序列号"}
+        try:
+            rc, out, err = self._adb_run(serial, ["shell", "pm", "trim-caches", "999G"], timeout=12)
+            text = (out + "\n" + err).strip()
+            ok = rc == 0 and "Error" not in text
+            return {"ok": ok, "mode": "trim",
+                    "text": "已向系统发起清理全部缓存（部分机型不会立刻变小）" if ok else text[-160:]}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": str(e)}
+
+    def adb_clear_cache(self, serial: str, pkg: str) -> Dict[str, Any]:
+        """清缓存：先 force-stop，再尝试 pm clear --cache-only（部分机型会挂起，超时兜底）。
+
+        pkg 为空 = 一键清理全部 App 缓存（pm trim-caches）。
+        """
+        pkg = (pkg or "").strip()
+        if not serial:
+            return {"ok": False, "error": "缺少设备序列号"}
+        if not pkg:
+            return self.adb_trim_all_caches(serial)
+        pkg = self._valid_pkg(pkg)
+        if not pkg:
+            return {"ok": False, "error": "缺少 App 包名"}
+        if pkg in ("android", "com.android.systemui", "com.android.settings"):
+            return {"ok": False, "error": "这是系统关键应用，不清缓存"}
+        # 1) 停止应用，释放占用（也避免缓存文件被写）
+        try:
+            self._adb_run(serial, ["shell", "am", "force-stop", pkg], timeout=6)
+        except Exception:  # noqa: BLE001
+            pass
+        # 2) pm clear --cache-only：vivo 等部分机型会一直挂起 → 超时兜底
+        try:
+            rc, out, err = self._adb_run(
+                serial, ["shell", "pm", "clear", "--cache-only", pkg], timeout=6)
+        except Exception:  # noqa: BLE001
+            rc, out, err = 1, "", "timeout"
+        text = (out + "\n" + err).strip()
+        # 3) 超时后服务端可能残留（下一次 adb 命令会立即返回 timeout），稍等再试
+        if rc != 0:
+            try:
+                time.sleep(0.4)
+                rc, out, err = self._adb_run(
+                    serial, ["shell", "pm", "clear", "--cache-only", "--user", "0", pkg], timeout=5)
+                text = (out + "\n" + err).strip()
+            except Exception:  # noqa: BLE001
+                pass
+        ok = rc == 0 and ("Success" in text or "success" in text)
+        if ok:
+            return {"ok": True, "mode": "cache", "text": "已清理缓存"}
+        # 4) 兜底：pm trim-caches（不保证缩小，但能触发系统清理）
+        try:
+            self._adb_run(serial, ["shell", "pm", "trim-caches", "999G"], timeout=10)
+        except Exception:  # noqa: BLE001
+            pass
+        if "timed out" in text.lower() or "timeout" in text.lower() or "time out" in text.lower():
+            return {"ok": False, "timeout": True, "need_full": True,
+                    "error": "这台设备不支持只清缓存（命令无响应）；可以改用「清除数据」（会清空该 App 的数据和缓存）"}
+        return {"ok": False, "need_full": True, "error": (text[-160:] or "清理缓存失败")}
+
+    def adb_clear_data(self, serial: str, pkg: str) -> Dict[str, Any]:
+        """清除应用数据（pm clear，慎用：会清空该 App 数据和缓存）。"""
+        pkg = self._valid_pkg(pkg)
+        if not serial:
+            return {"ok": False, "error": "缺少设备序列号"}
+        if not pkg:
+            return {"ok": False, "error": "缺少 App 包名"}
+        if pkg in ("android", "com.android.systemui", "com.android.settings"):
+            return {"ok": False, "error": "这是系统关键应用，不能清除数据"}
+        try:
+            self._adb_run(serial, ["shell", "am", "force-stop", pkg], timeout=6)
+            rc, out, err = self._adb_run(serial, ["shell", "pm", "clear", pkg], timeout=10)
+            text = (out + "\n" + err).strip()
+            ok = rc == 0 and ("Success" in text or "success" in text)
+            return {"ok": ok, "text": ("" if ok else text[-200:] or "清除失败")}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": str(e)}
+
+    def adb_install_staged(self, serial: str, gid: str) -> Dict[str, Any]:
+        """安装已通过 /cast/api/input 分块上传到电脑的 APK。"""
+        if not serial:
+            return {"ok": False, "error": "缺少设备序列号"}
+        tr = self.staging.get(gid)
+        src = self.staging.path_of(gid)
+        if tr is None or not os.path.isfile(src):
+            return {"ok": False, "error": "APK 还没上传完成"}
+        name = str(tr.get("name") or "app.apk")
+        if not name.lower().endswith(".apk"):
+            name += ".apk"
+        tmp = src + "_" + re.sub(r"[^A-Za-z0-9_.\-]", "_", name)
+        try:
+            import shutil
+            shutil.copyfile(src, tmp)
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": f"整理上传文件失败：{e}"}
+        try:
+            res = self.adb_install(serial, tmp)
+            res["name"] = name
+            return res
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+    def adb_install(self, serial: str, apk_path: str) -> Dict[str, Any]:
+        """把电脑上的 APK 安装到设备（adb install -r）。"""
+        if not serial:
+            return {"ok": False, "error": "缺少设备序列号"}
+        apk_path = (apk_path or "").strip()
+        if not apk_path or not os.path.isfile(apk_path):
+            return {"ok": False, "error": "找不到 APK 文件"}
+        if not apk_path.lower().endswith(".apk"):
+            return {"ok": False, "error": "请选择 .apk 安装包"}
+        try:
+            rc, out, err = self._adb_run(serial, ["install", "-r", apk_path], timeout=180)
+            text = (out + "\n" + err).strip()
+            ok = rc == 0 and "Success" in text
+            if not ok and "INSTALL_FAILED_UPDATE_INCOMPATIBLE" in text:
+                # 签名不一致：卸载旧版后重装
+                try:
+                    rc2, out2, err2 = self._adb_run(serial, ["uninstall", self._pkg_from_apk(apk_path)], timeout=20)
+                    text2 = (out2 + "\n" + err2).strip()
+                    if rc2 == 0 and "Success" in text2:
+                        rc, out, err = self._adb_run(serial, ["install", "-r", apk_path], timeout=180)
+                        text = (out + "\n" + err).strip()
+                        ok = rc == 0 and "Success" in text
+                except Exception:  # noqa: BLE001
+                    pass
+            return {"ok": ok, "text": ("安装成功" if ok else (text[-240:] or "安装失败")),
+                    "name": os.path.basename(apk_path)}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": str(e)}
+
+    @staticmethod
+    def _pkg_from_apk(apk_path: str) -> str:
+        """尽量从 apk 文件名推断包名（失败就返回空，让 adb 报错）。"""
+        try:
+            import zipfile
+            with zipfile.ZipFile(apk_path) as z:
+                if "AndroidManifest.xml" in z.namelist():
+                    # 二进制 manifest 不做完整解析，交给 aapt 之外的简易字符串搜索
+                    data = z.read("AndroidManifest.xml")
+                    m = re.search(rb"com\.[A-Za-z0-9_.]{3,}", data)
+                    if m:
+                        return m.group(0).decode("ascii", "ignore")
+        except Exception:  # noqa: BLE001
+            pass
+        return ""
+
     # ------------------------------------------------------------------ 状态 / 会话
     def report_play(self, payload: Dict[str, Any]) -> None:
         with self._session_lock:
@@ -1876,6 +2343,9 @@ class CastServer:
             "adb_devices": self.adb_tv_list(),
             "now": s,
             "adb_available": self._adb.available,
+            "fill_enabled": bool(self.fill_enabled),
+            "fill_mode": self.fill_mode,
+            "ffmpeg": bool(self.find_ffmpeg()),
         }
 
 
@@ -2046,6 +2516,7 @@ video{width:100%;border-radius:12px;background:#000;max-height:46vh}
   <button data-tab="lib">媒体库</button>
   <button data-tab="dev">电视设备</button>
   <button data-tab="ctl">遥控器</button>
+  <button data-tab="mgr">电视管理</button>
 </div>
 
 <div id="tab-push" class="tabc">
@@ -2065,6 +2536,14 @@ video{width:100%;border-radius:12px;background:#000;max-height:46vh}
       </div>
     </div>
     <div class="muted" id="pushHint" style="margin-top:8px">视频会上传到电脑，电视从电脑直接拉流播放（支持拖进度条）；也可以直接在电视的「媒体 / 视频」应用里浏览「媒体库」。</div>
+    <div class="row" style="margin-top:10px">
+      <label class="muted" style="flex:1;min-width:180px">电视全屏适配：<select id="fillMode" style="background:#0c1219;border:1px solid #223040;border-radius:8px;color:#eef4fb;padding:6px 8px;font-size:12px;margin-left:4px">
+        <option value="crop">裁剪铺满屏幕（推荐）</option>
+        <option value="blur">模糊背景铺满（不裁画面）</option>
+        <option value="stretch">拉伸铺满（无损·长视频）</option>
+        <option value="off">关闭（原样播放）</option>
+      </select></label>
+    </div>
   </div>
 </div>
 
@@ -2113,6 +2592,33 @@ video{width:100%;border-radius:12px;background:#000;max-height:46vh}
     <div id="appList" class="list"></div>
   </div>
 </div>
+
+<div id="tab-mgr" class="tabc hidden">
+  <div class="card">
+    <h2>电视存储与清理</h2>
+    <div id="mgrDev" class="muted">未连接 Android 电视（先到「电视设备」页 adb 连接）</div>
+    <div id="mgrStor" class="muted" style="margin-top:8px">读取存储信息…</div>
+    <div class="row" style="margin-top:8px">
+      <button id="btnStor">刷新存储</button>
+      <button class="warn" id="btnTrim">一键清缓存（全部 App）</button>
+    </div>
+    <div class="muted" style="margin-top:8px">部分电视系统不支持只清缓存命令，会提示改用「清除数据」（会清空该 App 的数据和缓存，慎用）。</div>
+  </div>
+  <div class="card">
+    <h2>安装应用（APK）</h2>
+    <div class="row">
+      <button class="pri" id="btnPickApk">选择 APK 安装包</button>
+      <input type="file" id="apkIn" accept=".apk,application/vnd.android.package-archive" style="display:none">
+      <span class="muted" id="apkInfo">未选择</span>
+    </div>
+    <div class="prog" id="apkProgBox" style="display:none;flex:0 0 100%;margin-top:10px"><i id="apkProg"></i></div>
+    <div class="muted" id="apkHint" style="margin-top:8px">APK 先上传到电脑，再通过 adb 安装到电视（自动覆盖安装）。</div>
+  </div>
+  <div class="card">
+    <h2>电视上的 App（可卸载 / 清缓存）</h2>
+    <div id="mgrApps" class="list"></div>
+  </div>
+</div>
 </div>
 <div class="bar"><div class="prog" id="barProgBox" style="cursor:pointer"><i id="barProg"></i></div>
 <span class="t" id="barTxt">未在播放</span><span class="muted" id="barPos"></span>
@@ -2120,6 +2626,7 @@ video{width:100%;border-radius:12px;background:#000;max-height:46vh}
 <button id="barPlay">▶</button>
 <button id="barStop">⏹</button>
 <button id="barFwd" title="前进30秒">⏩</button>
+<button id="barFit" title="电视全屏适配（按电视分辨率自动铺满）">全屏适配:开</button>
 </div>
 <div class="toast" id="toast"></div>
 <script>
@@ -2178,7 +2685,7 @@ document.querySelectorAll('.tabs button').forEach(function(b){
     document.querySelectorAll('.tabc').forEach(function(c){c.classList.add('hidden')});
     $('tab-'+b.getAttribute('data-tab')).classList.remove('hidden');
     var t=b.getAttribute('data-tab');
-    if(t==='dev') loadDev(); if(t==='lib') loadLib(); if(t==='ctl') loadCtl();
+    if(t==='dev') loadDev(); if(t==='lib') loadLib(); if(t==='ctl') loadCtl(); if(t==='mgr') loadMgr();
   };
 });
 
@@ -2235,10 +2742,23 @@ function startFeeder(f, gid, size){
     }).catch(function(e){ T('传输中断：'+e); });
   })();
 }
+// 电视全屏适配开关（localStorage 持久化）
+var fillEnabled=true, fillMode='crop';
+try{ fillEnabled=(localStorage.getItem('ph_fill')!=='0'); fillMode=localStorage.getItem('ph_fill_mode')||'crop'; }catch(e){}
+function applyFillUI(){
+  fillEnabled = fillMode!=='off';
+  try{ localStorage.setItem('ph_fill', fillEnabled?'1':'0'); localStorage.setItem('ph_fill_mode', fillMode); }catch(e){}
+  if($('fillMode')) $('fillMode').value=fillMode;
+  if($('barFit')) $('barFit').textContent='全屏适配:'+(fillEnabled?'开':'关');
+}
+if($('fillMode')) $('fillMode').onchange=function(){ fillMode=this.value; applyFillUI(); T(fillEnabled?('全屏适配：'+this.options[this.selectedIndex].text):'已关闭全屏适配'); };
+if($('barFit')) $('barFit').onclick=function(){ fillMode=(fillEnabled?'off':'crop'); applyFillUI(); T(fillEnabled?'全屏适配已开：按电视屏幕分辨率自动铺满':'已关闭全屏适配',1200); };
+applyFillUI();
+function fillCfg(){ return {fill_mode:fillMode, fill_enabled:(fillMode!=='off')}; }
 $('btnPlay').onclick=function(){
   if(!cur){ T('先选一个视频文件'); return; }
   var dev=SEL.push&&SEL.push.id?SEL.push.id:'';
-  post('/cast/api/input',{op:'play',grantId:cur.grantId,title:cur.name.replace(/\.[^.]+$/,''),device:dev}).then(function(r){
+  post('/cast/api/input',Object.assign({op:'play',grantId:cur.grantId,title:cur.name.replace(/\.[^.]+$/,''),device:dev},fillCfg())).then(function(r){
     T(r.ok?('已投到 '+(r.device||'电视')):('投屏失败：'+(r.error||'请先在「电视设备」里搜索到电视')))
   }).catch(function(e){ T('投屏失败：'+e); });
 };
@@ -2289,8 +2809,8 @@ $('btnRescan').onclick=loadLib;
 $('btnPlaySel').onclick=function(){
   if(!SEL.lib){ T('先在列表里选一个视频'); return; }
   var dev=SEL.push&&SEL.push.id?SEL.push.id:'';
-  post('/cast/api/play',{id:SEL.lib.id,device:dev}).then(function(r){
-    T(r.ok?('已在 '+(r.device||'电视')+' 上播放：'+SEL.lib.title):('投屏失败：'+(r.error||'未发现电视渲染器')));
+  post('/cast/api/play',Object.assign({id:SEL.lib.id,device:dev},fillCfg())).then(function(r){
+    T(r.ok?('已在 '+(r.device||'电视')+' 上播放：'+SEL.lib.title+(r.fit?('（'+r.fit+'）'):'')):('投屏失败：'+(r.error||'未发现电视渲染器')));
   }).catch(function(e){ T('投屏失败：'+e); });
 };
 
@@ -2324,9 +2844,10 @@ function loadDev(){
       ad.forEach(function(x){ ah+='<div class="it" data-adb="'+esc(x.serial)+'"><span class="ic">📱</span><div class="nm">'+esc(x.name||'Android 电视')+' <span class="muted" style="font-size:11px">'+esc(x.serial)+'</span></div></div>'; });
     }
     $('adbList').innerHTML=ah;
-    $('adbList').querySelectorAll('.it').forEach(function(el){ el.onclick=function(){ ctlSerial=el.getAttribute('data-adb'); $('ctlDev').innerHTML='<span class="tag">当前电视</span>'+esc(ctlSerial); loadApps(); T('已选 adb 电视',1000); }; });
+    $('adbList').querySelectorAll('.it').forEach(function(el){ el.onclick=function(){ ctlSerial=el.getAttribute('data-adb'); $('ctlDev').innerHTML='<span class="tag">当前电视</span>'+esc(ctlSerial); loadApps(); if($('tab-mgr')&&!$('tab-mgr').classList.contains('hidden')) loadMgr(); T('已选 adb 电视',1000); }; });
     if(!ctlSerial && ad.length){ ctlSerial=ad[0].serial; }
     if($('ctlDev')) $('ctlDev').innerHTML=ctlSerial?('<span class="tag">当前电视</span>'+esc(ctlSerial)):'未连接 Android 电视（先到「电视设备」页 adb 连接）';
+    if($('mgrDev')) $('mgrDev').innerHTML=ctlSerial?('<span class="tag">当前电视</span>'+esc(ctlSerial)):'未连接 Android 电视（先到「电视设备」页 adb 连接）';
   }).catch(function(){ st.classList.add('off'); st.textContent='连接不到电脑端服务'; });
 }
 $('btnSearch').onclick=function(){ $('devList').textContent='正在搜索局域网电视…'; api('/cast/api/devices?scan=1').then(function(){ loadDev(); T('搜索完成',900); }); };
@@ -2358,6 +2879,141 @@ document.querySelectorAll('.dpad button,.pad button').forEach(function(b){
     post('/cast/api/adb/key',{serial:ctlSerial,key:k}).then(function(r){ if(!r.ok) T('失败：'+(r.error||'')); }).catch(function(){});
   };
 });
+
+// ================= 电视管理（安装 / 卸载 / 清缓存） =================
+function loadMgr(){
+  if(!ctlSerial){
+    // 直接切到本页时还没选过 adb 电视：先刷新设备列表（会自动选中第一台 adb 设备），稍后再重试
+    loadDev();
+    setTimeout(function(){
+      if(ctlSerial){ loadMgr(); return; }
+      if($('mgrDev')) $('mgrDev').innerHTML='未连接 Android 电视（先到「电视设备」页 adb 连接）';
+      if($('mgrStor')) $('mgrStor').textContent='';
+      if($('mgrApps')) $('mgrApps').innerHTML='<div class="muted" style="padding:8px">先连接 Android 电视</div>';
+    }, 600);
+    return;
+  }
+  $('mgrDev').innerHTML='<span class="tag">当前电视</span>'+esc(ctlSerial);
+  loadMgrStorage(); loadMgrApps();
+}
+function loadMgrStorage(){
+  if(!ctlSerial) return;
+  $('mgrStor').textContent='读取存储信息…';
+  api('/cast/api/adb/storage?serial='+encodeURIComponent(ctlSerial)).then(function(r){
+    if(!r||!r.ok){ $('mgrStor').textContent='读取存储失败：'+(r&&r.error||'未知'); return; }
+    var h='';
+    if(r.total){ h+='<div>存储空间：已用 '+fmtSz(r.used)+' / 共 '+fmtSz(r.total)+'，剩余 '+fmtSz(r.free)+'</div>'; }
+    if(r.cache){ h+='<div style="margin-top:4px">应用缓存占用：<b style="color:#fbd38d">'+fmtSz(r.cache)+'</b></div>'; }
+    if(r.app_data){ h+='<div>应用数据：'+fmtSz(r.app_data)+' · 应用大小：'+fmtSz(r.app_size||0)+'</div>'; }
+    if(!h) h='存储信息为空';
+    $('mgrStor').innerHTML=h;
+  }).catch(function(e){ $('mgrStor').textContent='读取存储失败：'+e; });
+}
+function confirmBox(msg){
+  return window.confirm(msg);
+}
+function loadMgrApps(){
+  if(!ctlSerial){ $('mgrApps').innerHTML='<div class="muted" style="padding:8px">先连接 Android 电视</div>'; return; }
+  $('mgrApps').innerHTML='<div class="muted" style="padding:8px">读取电视 App 列表…</div>';
+  api('/cast/api/adb/apps?serial='+encodeURIComponent(ctlSerial)).then(function(r){
+    var apps=(r&&r.apps)||[]; var h='';
+    apps.forEach(function(a){
+      var pkg=a.package||'';
+      h+='<div class="it" style="cursor:default" data-pkg="'+esc(pkg)+'"><span class="ic">📦</span><div class="nm">'+esc(a.name||pkg)+'<div class="muted" style="font-size:11px">'+esc(pkg)+'</div></div>'+
+        '<button class="warn" data-act="clear" style="padding:6px 9px;font-size:11px">清缓存</button>'+
+        '<button style="padding:6px 9px;font-size:11px" data-act="launch">打开</button>'+
+        '<button style="padding:6px 9px;font-size:11px;color:#f59a9a;border-color:#4a2a30" data-act="del">卸载</button></div>';
+    });
+    $('mgrApps').innerHTML=h||'<div class="muted" style="padding:8px">电视上没有可管理的 App</div>';
+    $('mgrApps').querySelectorAll('.it').forEach(function(el){
+      var pkg=el.getAttribute('data-pkg');
+      el.querySelectorAll('button').forEach(function(btn){
+        btn.onclick=function(ev){
+          ev.stopPropagation();
+          var act=btn.getAttribute('data-act');
+          if(act==='launch'){
+            post('/cast/api/adb/launch',{serial:ctlSerial,pkg:pkg}).then(function(r){ T(r.ok?'已在电视上打开':'启动失败：'+(r.error||'')); });
+            return;
+          }
+          if(act==='del'){
+            if(!confirmBox('确定从电视卸载「'+(pkg)+'」吗？')) return;
+            btn.disabled=true; btn.textContent='卸载中…';
+            post('/cast/api/adb/uninstall',{serial:ctlSerial,pkg:pkg}).then(function(r){
+              T(r.ok?'已卸载：'+pkg:('卸载失败：'+(r.error||'')));
+              loadMgrApps(); loadMgrStorage();
+            }).catch(function(e){ btn.disabled=false; btn.textContent='卸载'; T('卸载失败：'+e); });
+            return;
+          }
+          if(act==='clear'){
+            if(!confirmBox('清理「'+pkg+'」的缓存？')) return;
+            btn.disabled=true; btn.textContent='清理中…';
+            post('/cast/api/adb/clearcache',{serial:ctlSerial,pkg:pkg}).then(function(r){
+              if(r&&r.ok){ T('已清理缓存：'+pkg); btn.disabled=false; btn.textContent='清缓存'; loadMgrStorage(); return; }
+              if(r&&r.need_full){
+                var msg='这台设备不支持只清缓存；是否改为「清除数据」？\n（会清空该 App 的数据和缓存，下次打开需重新登录/设置）';
+                if(confirmBox(msg)){
+                  post('/cast/api/adb/cleardata',{serial:ctlSerial,pkg:pkg}).then(function(r2){
+                    T(r2&&r2.ok?'已清除数据：'+pkg:('清除失败：'+(r2&&r2.error||'')));
+                    btn.disabled=false; btn.textContent='清缓存'; loadMgrStorage();
+                  });
+                } else { btn.disabled=false; btn.textContent='清缓存'; T('已取消',900); }
+                return;
+              }
+              T('清理缓存失败：'+(r&&r.error||''));
+              btn.disabled=false; btn.textContent='清缓存';
+            }).catch(function(e){ btn.disabled=false; btn.textContent='清缓存'; T('清理缓存失败：'+e); });
+          }
+        };
+      });
+    });
+  }).catch(function(){ $('mgrApps').innerHTML='<div class="muted">读取失败</div>'; });
+}
+$('btnStor').onclick=function(){ loadMgrStorage(); };
+$('btnTrim').onclick=function(){
+  if(!ctlSerial){ T('先在「电视设备」页 adb 连接电视'); return; }
+  if(!confirmBox('清理电视上所有 App 的缓存？（部分电视可能不支持）')) return;
+  var btn=this; btn.disabled=true; btn.textContent='清理中…';
+  post('/cast/api/adb/clearcache',{serial:ctlSerial,all:true}).then(function(r){
+    btn.disabled=false; btn.textContent='一键清缓存（全部 App）';
+    T(r&&r.ok?'已清理缓存':('清理失败：'+(r&&r.error||'设备不支持'))); loadMgrStorage();
+  }).catch(function(e){ btn.disabled=false; btn.textContent='一键清缓存（全部 App）'; T('清理失败：'+e); });
+};
+$('btnPickApk').onclick=function(){ $('apkIn').click(); };
+$('apkIn').onchange=function(){
+  var f=this.files&&this.files[0]; if(!f) return;
+  if(!ctlSerial){ T('先在「电视设备」页 adb 连接电视'); return; }
+  $('apkInfo').textContent=f.name+' · '+fmtSz(f.size);
+  post('/cast/api/input',{op:'open',name:f.name,size:f.size,type:f.type||'application/vnd.android.package-archive'}).then(function(r){
+    if(!r.ok){ T('打开失败：'+(r.error||'')); return; }
+    var gid=r.grantId, off=0, CH=256*1024, total=f.size||0;
+    $('apkProgBox').style.display='block'; $('apkProg').style.width='0%';
+    $('apkHint').textContent='正在上传 APK 到电脑…';
+    (function next(){
+      if(off>=total){ uploadDone(gid,total); return; }
+      f.slice(off,off+CH).arrayBuffer().then(function(buf){
+        var hdrs={'Content-Type':'application/octet-stream','X-Grant':gid,'X-Offset':String(off),'X-Total':String(total)};
+        var step;
+        if(RPC){ step=rpcCall('POST','/cast/api/input',hdrs,toB64(new Uint8Array(buf))).then(function(r){ if(!r.ok) throw new Error('HTTP '+(r.status||'?')); }); }
+        else { step=fetch('/cast/api/input',{method:'POST',headers:hdrs,body:buf}).then(function(r){ if(!r.ok) throw new Error('HTTP '+r.status); }); }
+        return step.then(function(){
+          off+=buf.byteLength;
+          $('apkProg').style.width=Math.round(off/Math.max(1,total)*100)+'%';
+          if(off<total) next(); else uploadDone(gid,off);
+        });
+      }).catch(function(e){ $('apkHint').textContent='上传失败：'+e; });
+    })();
+  }).catch(function(e){ T('上传失败：'+e); });
+};
+function uploadDone(gid,size){
+  post('/cast/api/input',{op:'eof',grantId:gid,size:size}).catch(function(){});
+  $('apkHint').textContent='上传完成，正在安装到电视…';
+  post('/cast/api/adb/install',{serial:ctlSerial,grantId:gid}).then(function(r){
+    $('apkProgBox').style.display='none';
+    $('apkHint').textContent=r.ok?('安装成功：'+(r.name||'')):('安装失败：'+(r.text||r.error||'未知'));
+    T(r.ok?'已安装到电视':('安装失败：'+(r.text||r.error||'')), 3000);
+    loadMgrApps(); loadMgrStorage();
+  }).catch(function(e){ $('apkHint').textContent='安装失败：'+e; });
+}
 
 // ================= 电视播放远程控制 =================
 function ctl(action, value){
@@ -2392,7 +3048,7 @@ function poll(){
     var n=r.now;
     window.__lastNow=n||null;
     if(n){
-      $('barTxt').textContent='正在播放：'+(n.title||n.track||'');
+      $('barTxt').textContent='正在播放：'+(n.title||n.track||'')+(n.fit?(' · '+n.fit):'');
       var pct=n.duration?Math.min(100,Math.round(n.position/n.duration*100)):0;
       $('barProg').style.width=pct+'%';
       $('barPos').textContent=(n.paused?'已暂停 · ':'')+fmtD(n.position)+(n.duration?' / '+fmtD(n.duration):'');

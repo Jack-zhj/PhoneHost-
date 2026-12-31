@@ -140,9 +140,9 @@ PAGE = r"""<!doctype html>
   var sw=1920, sh=1080;                    // 电脑桌面像素尺寸
   var L={dw:0,dh:0,rot:0,vw:0,vh:0};       // 当前布局：未旋转显示尺寸(dw,dh)、旋转角、视口
   var rotPref='auto';
-  var fitMode='contain';                 // 'contain' 完整显示 / 'cover' 裁边铺满
+  var fitMode='cover';                   // 'cover' 按屏幕铺满 / 'contain' 完整显示（留黑边）
   try{ rotPref=localStorage.getItem('ph_rot')||'auto'; }catch(e){}
-  try{ fitMode=localStorage.getItem('ph_fit')||'contain'; }catch(e){}
+  try{ fitMode=localStorage.getItem('ph_fit')||'cover'; }catch(e){}
   var rightMode=false;
   var lastTap={t:0,cx:0,cy:0};
   var pendingClick=null;
@@ -1627,7 +1627,7 @@ class ReverseServer:
             return
         dpr = max(1.0, min(4.0, dpr))
         rot = rot if rot in (0, 90, 180, 270) else 0
-        fit = fit if fit in ("contain", "cover") else "contain"
+        fit = fit if fit in ("contain", "cover") else "cover"
         key = "default" if ws is None else ws
         self._viewports[key] = (vw, vh, dpr, rot, fit)
         self._recalc_width()

@@ -22,9 +22,10 @@ from PyQt5.QtWidgets import (
     QWidget,
 )
 
+from ..core import config
 from ..core.adb import Adb, Device
 from ..core.device_probe import list_mtp_devices
-from ..core.scrcpy_runner import ScrcpyOptions, ScrcpyRunner
+from ..core.scrcpy_runner import ScrcpyOptions, ScrcpyRunner, primary_screen_size
 from .usb_debug_dialog import UsbDebugDialog
 from .wireless_dialog import WirelessDialog
 
@@ -234,6 +235,32 @@ class ScrcpyPage(QWidget):
         qv.addLayout(opts_row)
         root.addWidget(card_q)
 
+        # ---------------- 屏幕适配卡片 ----------------
+        card_disp = self._card()
+        dsv = QVBoxLayout(card_disp)
+        dsv.setContentsMargins(18, 14, 18, 14)
+        dsv.setSpacing(8)
+
+        dsv.addWidget(self._card_title("屏幕显示（按电脑屏幕分辨率自动适配）"))
+        disp_row = QHBoxLayout()
+        disp_row.setSpacing(18)
+        self.chk_fullscreen = QCheckBox("全屏显示（铺满电脑屏幕）")
+        self.chk_wide = QCheckBox("宽屏全屏（横屏旋转 + 铺满电脑屏幕）")
+        self.chk_borderless = QCheckBox("无边框")
+        disp_row.addWidget(self.chk_fullscreen)
+        disp_row.addWidget(self.chk_wide)
+        disp_row.addWidget(self.chk_borderless)
+        disp_row.addStretch(1)
+        dsv.addLayout(disp_row)
+
+        self.disp_hint = QLabel("")
+        self.disp_hint.setObjectName("Hint")
+        self.disp_hint.setWordWrap(True)
+        dsv.addWidget(self.disp_hint)
+        root.addWidget(card_disp)
+
+        self._load_prefs()
+
         # ---------------- 操作区 ----------------
         action_row = QHBoxLayout()
         action_row.setSpacing(10)
@@ -311,6 +338,53 @@ class ScrcpyPage(QWidget):
         self.btn_mtp_guide.clicked.connect(self._on_mtp_guide)
         self.log_signal.connect(self._append_log)
         self.exited_signal.connect(self._on_runner_exited)
+        self.chk_fullscreen.stateChanged.connect(self._on_display_changed)
+        self.chk_wide.stateChanged.connect(self._on_display_changed)
+        self.chk_borderless.stateChanged.connect(self._on_display_changed)
+
+    # ------------------------------------------------------------------ 显示偏好
+    def _on_display_changed(self, *_a):
+        # 宽屏全屏必须全屏 + 无边框（否则横屏旋转后仍带窗口边框）
+        if self.chk_wide.isChecked():
+            self.chk_fullscreen.blockSignals(True)
+            self.chk_borderless.blockSignals(True)
+            self.chk_fullscreen.setChecked(True)
+            self.chk_borderless.setChecked(True)
+            self.chk_fullscreen.blockSignals(False)
+            self.chk_borderless.blockSignals(False)
+        self._update_display_hint()
+
+    def _update_display_hint(self):
+        try:
+            sw, sh = primary_screen_size()
+        except Exception:  # noqa: BLE001
+            sw, sh = 1920, 1080
+        if self.chk_wide.isChecked():
+            mode = f"宽屏全屏：手机画面按 {sw}×{sh} 横屏铺满整个电脑屏幕（无边框）"
+        elif self.chk_fullscreen.isChecked():
+            mode = f"全屏显示：投屏窗口全屏铺满 {sw}×{sh} 电脑屏幕（竖屏画面居中，两侧留黑）"
+        elif self.chk_borderless.isChecked():
+            mode = "窗口模式 · 无边框"
+        else:
+            mode = "窗口模式 · 按画质预设显示"
+        self.disp_hint.setText(mode + "。电脑屏幕分辨率变化后重新连接即可自动适配。")
+
+    def _load_prefs(self):
+        cfg = config.load()
+        self.chk_fullscreen.setChecked(bool(cfg.get("scrcpy_fullscreen", True)))
+        self.chk_wide.setChecked(bool(cfg.get("scrcpy_wide", False)))
+        self.chk_borderless.setChecked(bool(cfg.get("scrcpy_borderless", True)))
+        self._update_display_hint()
+
+    def _save_prefs(self):
+        try:
+            cfg = config.load()
+            cfg["scrcpy_fullscreen"] = bool(self.chk_fullscreen.isChecked())
+            cfg["scrcpy_wide"] = bool(self.chk_wide.isChecked())
+            cfg["scrcpy_borderless"] = bool(self.chk_borderless.isChecked())
+            config.save(cfg)
+        except Exception:  # noqa: BLE001
+            pass
 
     # ------------------------------------------------------------------ 日志
     def _on_runner_log(self, text: str):
@@ -554,6 +628,13 @@ class ScrcpyPage(QWidget):
             return
 
         preset = self._current_preset()
+        fullscreen = bool(self.chk_fullscreen.isChecked())
+        wide = bool(self.chk_wide.isChecked())
+        borderless = bool(self.chk_borderless.isChecked()) or wide
+        try:
+            sw, sh = primary_screen_size()
+        except Exception:  # noqa: BLE001
+            sw, sh = 1920, 1080
         opts = ScrcpyOptions(
             serial=serial,
             max_size=preset.max_size,
@@ -562,12 +643,19 @@ class ScrcpyPage(QWidget):
             stay_awake=self.chk_awake.isChecked(),
             turn_screen_off=self.chk_screenoff.isChecked(),
             no_audio=True,
+            fullscreen=fullscreen,
+            window_borderless=borderless,
+            display_orientation=90 if wide else 0,
+            # 非全屏时若开启无边框，窗口直接按电脑屏幕分辨率定尺寸
+            window_width=(0 if fullscreen else (sw if borderless else 0)),
+            window_height=(0 if fullscreen else (sh if borderless else 0)),
         )
         if self.runner.start(opts):
             self._state = "connected"
             self._set_connected_ui(True)
-            self._append_log(f"## 开始投屏：{serial} · {preset.title}")
-            self.status_label.setText(f"投屏进行中 · {dev.name}")
+            mode_txt = "宽屏全屏" if wide else ("全屏" if fullscreen else "窗口")
+            self._append_log(f"## 开始投屏：{serial} · {preset.title} · {mode_txt}（电脑屏幕 {sw}×{sh}）")
+            self.status_label.setText(f"投屏进行中 · {dev.name} · {mode_txt}")
             # 有些失败（设备离线）会让 scrcpy 启动后立刻退出，这里做一次延迟检查
             QTimer.singleShot(1200, self._check_after_start)
         else:
@@ -607,6 +695,9 @@ class ScrcpyPage(QWidget):
             b.setEnabled(not connected)
         self.chk_awake.setEnabled(not connected)
         self.chk_screenoff.setEnabled(not connected)
+        self.chk_fullscreen.setEnabled(not connected)
+        self.chk_wide.setEnabled(not connected)
+        self.chk_borderless.setEnabled(not connected and not self.chk_wide.isChecked())
         self._update_connect_enabled()
 
     # ------------------------------------------------------------------ USB 调试指南
@@ -639,6 +730,7 @@ class ScrcpyPage(QWidget):
             pass
 
     def shutdown(self):
+        self._save_prefs()
         try:
             self._poll_timer.stop()
         except Exception:  # noqa: BLE001

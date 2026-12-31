@@ -8,9 +8,58 @@
 - **手机控制电脑**：手机浏览器扫码，或安装 Android App 经 **Wi-Fi / 蓝牙** 直连，实时查看并触控电脑桌面
 - **远程控制（公网）**：双方只要能上网（不同 Wi-Fi、4G/5G 均可）就能控制，桌面端一键开公网隧道并给出带访问令牌的 https 地址
 
-> 当前版本 **v0.6.4**（App v1.4.0）：**新增「电视投屏」——手机和电脑都能访问并控制电视**。电脑端新增「电视投屏」页签：① 电脑当 DLNA 媒体服务器（电视的「媒体 / 视频 / 本地媒体」应用能直接搜到并播放电脑上的视频）；② 生成手机 / 电脑通用的投屏控制页 `/cast`（视频直推、媒体库、电视发现、播放控制、Android 电视 adb 遥控/开 App）；③ 手机「手机控制电脑」页面顶部工具栏新增「投屏」按钮，点开即用同一套投屏控制页（经公网隧道/手机 App 也能用）。
+> 当前版本 **v0.6.5**（App v1.4.0）：**新增「电视管理」+ 投屏自动全屏适配**。① 电视管理：手机 / 电脑的投屏控制页新增「电视管理」页签，adb 连上 Android 电视后可以**安装 APK、卸载应用、清理缓存（单 App / 一键清全部，不支持只清缓存的机型自动提示改「清除数据」）、清除数据、查看存储与缓存占用**；电脑端「电视投屏」页签新增同名卡片。② 视频投到电视时**按电视屏幕分辨率自动全屏适配**（`crop` 裁边铺满 / `blur` 模糊背景铺满 / `stretch` 拉伸不转码 / 关闭，需本机有 ffmpeg）。③ 电脑控制手机 scrcpy 新增**全屏 / 宽屏全屏（横屏旋转铺满电脑屏幕）**，按电脑主屏分辨率自动适配。④ 手机看电脑默认按手机屏幕分辨率**铺满**（`cover`，可在页面切回 `contain`）。
 >
-> v0.6.3 已实现：公网隧道低延迟（ack 管道化窗口 + 操作输入绕开窗口 + 整帧带宽自适应档位）；v0.6.2 已修复天翼云电脑等精简环境 DLL 冲突弹出的崩溃（纯 Python 生成 OpenSSH 密钥、随包 `libcrypto.dll`、ssh 候选校验、`SetErrorMode`）与公网画面实时更新；v0.6.1 修复换电脑后蓝牙与公网隧道；v0.6.0 起支持远程访问（公网隧道 + 随机访问令牌 `?k=`，公网请求无令牌 403，局域网/USB/蓝牙免密）。
+> v0.6.4 已实现：电视投屏（DLNA 媒体服务器 + `/cast` 投屏控制页 + UPnP/Dial 投屏 + Android 电视 adb 遥控）；v0.6.3 公网隧道低延迟；v0.6.2 修复天翼云电脑等精简环境 DLL 冲突弹出的崩溃；v0.6.1 修复换电脑后蓝牙与公网隧道；v0.6.0 起支持远程访问（公网隧道 + 随机访问令牌 `?k=`，公网请求无令牌 403，局域网/USB/蓝牙免密）。
+
+### v0.6.5 · 电视管理（装 / 卸 / 清缓存）+ 投屏自动全屏适配
+
+**1. 电视管理（Android 电视 adb）**
+
+- **投屏控制页 `/cast` 新增「电视管理」页签**：顶部显示当前 adb 电视；「刷新存储」读取 `dumpsys diskstats` / `df /data`（已用 / 共 / 剩余、应用缓存占用、应用数据 / 应用大小）；「一键清缓存（全部 App）」发 `pm trim-caches 999G`；「选择 APK 安装包」把电脑/手机上的 `.apk` 分块（256KB）上传到电脑再由 `adb install -r` 装到电视（覆盖安装；包名冲突时自动卸载重装）；「电视上的 App」列表每项带 **清缓存 / 打开 / 卸载** 三个按钮，卸载前二次确认
+- **清缓存的兼容兜底**：部分机型（实测 vivo Android 14）`pm clear --cache-only <pkg>` 会卡住无响应 → 先 `am force-stop`，`pm clear --cache-only` 只等 6s，失败再 `--user 0` 等 5s，仍超时则返回 `need_full` → 前端弹窗提示「这台设备不支持只清缓存；是否改为『清除数据』？」（清除数据会清空该 App 的数据和缓存）；一键清全部用 `pm trim-caches`（实测 1s 返回成功）
+- **安全保护**：`android`、`com.android.systemui`、`com.android.settings` 等系统关键包禁止卸载；包名做正则校验
+- **新 API（`app/core/cast_server.py`，走 `_api_adb`）**：`GET /cast/api/adb/storage?serial=`、`POST /cast/api/adb/uninstall`、`POST /cast/api/adb/clearcache`（`{serial, pkg}` 或 `{serial, all:true}`）、`POST /cast/api/adb/cleardata`、`POST /cast/api/adb/install`（`{serial, grantId}` / `{serial, path}`）
+- **电脑端「电视投屏」页签新增「电视管理（adb 已连接）」卡片（`app/ui/page_cast.py`）**：刷新存储 / 清缓存 / 清除数据 / 卸载应用 / 安装 APK…（选电脑上的 `.apk`），针对上面选中的电视 App；缓存不支持时自动询问是否改清除数据
+- **Web 端页签交互细节**：直接切到「电视管理」时若还没选过 adb 设备，会自动刷新设备并选中第一台 adb 设备（不用先点「电视设备」页）；列表加载失败/未连接都会给出明确提示
+
+**2. 视频投到电视自动全屏（按电视分辨率）**
+
+- 投屏前用 ffmpeg 探测视频分辨率 / 显示宽高比 / 时长 / 是否有音轨，再按电视屏幕分辨率（adb 在线时读 `wm size`，否则 1920×1080）生成适配副本并缓存（`%TEMP%/phonehost_cast_fit/fit_<md5>.mp4`，同一视频同一参数不会重复转码）：
+  - **裁边铺满 `crop`**（默认，适合横屏视频）：`scale=W:H:force_original_aspect_ratio=increase,crop=W:H,setsar=1` + libx264 veryfast crf21 + `-c:a copy -movflags +faststart`；画面比例已匹配电视时不转码
+  - **模糊背景铺满 `blur`**（适合竖屏视频 9:16）：背景铺满 + `boxblur=24:4`，前景等比缩放居中 `overlay`
+  - **拉伸铺满 `stretch`**（长视频 >180s 或手动选）：`-c copy -aspect W:H -movflags +faststart` 无损 remux 改显示比例，0.1s 完成
+  - **关闭 `off`**：原比例播放
+- 投屏响应 / 会话状态带 `fit` 说明（如「已按电视 1920×1080 自动全屏适配：模糊背景铺满 → 1920×1080」），底栏播放中会显示；`/cast` 的「视频直推」有「电视全屏适配」下拉框，底栏有「全屏适配:开/关」快捷按钮（localStorage 持久化）
+- 电脑端「电视投屏」页签左侧新增「投电视全屏适配」下拉（裁边铺满 / 模糊背景铺满 / 拉伸铺满 / 关闭），写入配置 `cast_fill_mode` / `cast_autofill`，启动投屏服务时生效
+- **ffmpeg 为可选依赖**：程序按 `PHONEHOST_FFMPEG` 环境变量 → 程序目录/`_MEIPASS` 下 `ffmpeg/ffmpeg.exe` → `vendor/ffmpeg/ffmpeg.exe` → `PATH` → `C:\ffmpeg\bin`、`D:\yt-dlp-toolkit\ffmpeg.exe` 等候选查找；找不到时不影响投屏，只是按原比例播放（`/cast/api/status` 的 `ffmpeg` 字段可查）
+- 注意：竖屏视频在 16:9 电视上要么「模糊背景铺满」要么「裁边铺满」（会裁掉上下），`crop` 对竖屏视频会截掉较大部分画面，竖屏建议选 `blur` 或 `stretch`
+
+**3. 电脑控制手机 scrcpy 全屏 / 宽屏全屏（按电脑屏幕分辨率）**
+
+- 「电脑控制手机」页签新增「屏幕显示（按电脑屏幕分辨率自动适配）」卡片：**全屏显示**（`--fullscreen`，竖屏画面居中两侧留黑，默认开）、**宽屏全屏**（`--fullscreen --window-borderless --display-orientation 90`，手机画面横屏旋转 90° 铺满电脑屏幕）、**无边框**（窗口模式按电脑屏幕分辨率定窗口大小），实时提示当前模式与电脑屏幕尺寸（`1920×1080` 等）
+- 主屏分辨率用 Win32 `EnumDisplaySettingsW` 读（`primary_screen_size()`），DPI 缩放下也拿到真实物理分辨率；配置键 `scrcpy_fullscreen` / `scrcpy_wide` / `scrcpy_borderless`
+- 实测（vivo V2353DA 1080×2408 → 电脑 1920×1080）：`--fullscreen` 竖屏居中；宽屏全屏画面横屏旋转铺满（因手机 20:9，左右留少量黑边）；`--new-display` 虚拟显示方案实测多跑几次会在手机残留 `app_process`（scrcpy server）占满 MediaCodec 导致启动即退（`MediaCodec$CodecException / NO_MEMORY`），故不采用
+
+**4. 手机看电脑默认铺满（`reverse_server.py`）**
+
+- 手机端页面 `fitMode` 默认值由 `contain` 改为 **`cover`**（按手机屏幕分辨率铺满，画面填满屏幕，边缘会被裁掉），HUD「铺满」按钮仍可切回「适应」（完整显示留黑边），选择存 localStorage `ph_fit`
+- 服务端 `_on_viewport` / `_recalc_width` 按手机视口×DPR 自动把抓屏宽度调到需要的像素（竖屏 `cover` 且 DPR 2.5 时可达电脑屏幕 1920px；公网隧道/蓝牙低带宽档仍按固定清晰宽度）
+
+**真机实测（v0.6.5，vivo V2353DA 作为 adb 目标 + TCL 55C78 作为电视）**
+
+- `/cast` 页含「电视管理」页签：直接切过去自动选中 adb 设备 `10AE7U00RN0015T`，读到存储（已用 125.8 GB / 共 462.5 GB，应用缓存 9.8 GB）、58 个 App；每个 App 有清缓存/打开/卸载按钮
+- 浏览器内实测「清缓存 → 设备不支持（12.6s 超时返回 `need_full`）→ 弹窗确认 → 清除数据成功」整条确认链走通（`已清除数据：com.phonehost.remote`）
+- 一键清缓存（`all:true`）1.0s 返回成功（`pm trim-caches`）；保护包 `com.android.systemui` 返回「这是系统关键应用，不能卸载」
+- APK 端到端：`open` → 256KB 分块上传 → `eof` → `adb/install` 成功安装 `android/手机控制电脑.apk`（versionName 1.4.0）
+- 全屏适配：竖屏视频（720×1280 9:16）`fill_mode=blur` → 生成 `fit_xxx.mp4` 1920×1080，TCL 电视播放 / Seek 正常；`stretch` / `off` 均验证；横屏 16:9 视频无需处理
+- 手机看电脑：视口 412×915、DPR 2.5 时 `fit=cover`，服务端抓屏宽度自动 1920px（`## 已按手机屏幕分辨率调整画面宽度：1920px`）
+
+**注意 / 限制**
+
+- 电视管理的装 / 卸 / 清缓存需要电视已用 adb 连接（电视开「开发者选项 → ADB 调试」，电脑 adb 连接电视 IP:5555 或 USB）；TCL 55C78 未开网络 ADB（5555 不通），电视管理的 UI 操作以 USB 连接的 vivo 手机代替验证
+- 部分电视系统不支持 `pm clear --cache-only` 只清缓存，会提示改「清除数据」（会清空该 App 数据，需重新登录）；`pm trim-caches` 只向系统发起清理，部分机型缓存数字不会立刻变小
+- **exe 校验（v0.6.5 最新）**：`dist/手机主机管家.exe` 为 **80,985,105 字节**，SHA256 `5d83db2db7298295429aa113eb67cf0f33fcc03727975a16e2c95b0a367c7696`；在云电脑上执行 `certutil -hashfile 手机主机管家.exe SHA256` 应得到完全相同的值，大小不对就是没拷完整
 
 ### v0.6.4 · 电视投屏（手机 / 电脑都能访问控制电视）
 
@@ -312,14 +361,14 @@ app/
     screen_capture.py # GDI BitBlt 抓屏 + JPEG 编码（ctypes）
     input_inject.py   # SendInput 键鼠/文本注入（ctypes）
     reverse_server.py # 本地 HTTP + WebSocket 服务：内嵌页面、推送画面、回传触控、/cast 代理与投屏 RPC 桥
-    cast_server.py    # 电视投屏：DLNA MediaServer + SSDP 发现 + /cast 控制页 + 视频分块上传/Range 拉流 + UPnP/Dial 投屏 + adb 电视遥控
+    cast_server.py    # 电视投屏：DLNA MediaServer + SSDP 发现 + /cast 控制页 + 视频分块上传/Range 拉流 + UPnP/Dial 投屏 + adb 电视遥控/电视管理（装/卸/清缓存）+ 视频投电视全屏适配（ffmpeg）
     remote_tunnel.py  # 公网远程访问隧道：ssh 反向隧道（serveo/localhost.run/pinggy）+ cloudflared 兜底
     tunnel_server.py  # 蓝牙 RFCOMM 多路复用隧道服务端（手机无 Wi-Fi 也能用）
   ui/
     main_window.py    # 主窗口 + 侧边栏导航
     page_scrcpy.py    # 「电脑控制手机」页签
     page_reverse.py   # 「手机控制电脑」页签（含蓝牙直连 / 远程访问（公网）开关）
-    page_cast.py      # 「电视投屏」页签（DLNA 媒体库 / 设备发现 / adb 遥控 / 投屏控制页二维码）
+    page_cast.py      # 「电视投屏」页签（DLNA 媒体库 / 设备发现 / adb 遥控 / 电视管理 / 全屏适配模式 / 投屏控制页二维码）
     usb_debug_dialog.py # USB 调试开启指南（自动检测）
     wireless_dialog.py# 无线连接向导
     styles.py         # 深色渐变主题样式 + 自绘复选框图标
@@ -349,5 +398,8 @@ dist/手机主机管家.exe  # 打包产物
 - 远程访问（公网）：`remote_tunnel.py` 起 `ssh -tt -F NUL -R 80:127.0.0.1:<端口>` 反向隧道（serveo.net → pinggy.io → localhost.run，serveo 443 兜底，最后用内置 cloudflared），独立读线程从输出解析 `https://…` 公网地址；内置 `vendor/ssh/ssh.exe`、`ssh-keygen.exe`、`libcrypto.dll`（`_MEIPASS/ssh/`），首次自动用**纯 Python** 生成专用 `tunnel_ed25519` 密钥（不依赖 ssh-keygen.exe，规避云电脑 DLL 冲突）；`_find_ssh` 先跑 `ssh -V` 验证候选可用，坏 ssh 自动换候选 / 退 cloudflared；`main.py` 与隧道启动前 `SetErrorMode` 抑制加载失败模态框；`ReverseServer.access_token` 校验公网代理请求（`X-Forwarded-For`/`CF-Connecting-Ip` 等）的 `?k=` 令牌，缺失即 HTTP 403 / WS 1008；页面 JS 从 URL 取 `k` 存 sessionStorage 并拼到 `wss://…/ws?k=`
 - 公网隧道流控：识别隧道客户端后自动切低带宽档（1280px WebP q55 + PHU1 增量补丁、4fps、单帧 ≤48KB），页面每画完一帧回 `ack`，服务端 1 帧在途窗口 + 3s 超时丢旧帧，6s 无 ack 的旧缓存页面自动降级为 22KB/s 字节预算，避免 ssh 通道积压导致「能操作但画面不动」
 - 电视投屏：`cast_server.py` 用标准库 `ThreadingHTTPServer` 起在 `0.0.0.0:8654`，同时做 DLNA MediaServer（SSDP `239.255.255.250:1900` + ContentDirectory/ConnectionManager SOAP）与 `/cast` 控制页；SSDP 发现本机作为搜索方向子网 `.255` + 组播发 M-SEARCH，抓设备描述解析 `friendlyName/modelName` 并解析 AVTransport/RenderingControl 的 controlURL 与 SCPD 动作；视频直推上传落盘在 `%TEMP%/phonehost_cast/<grantId>.bin`，`publish` 进媒体库后电视按 Range 拉流；adb 通过随包 adb 连 `ip:5555`，`pm list packages -3` + `dumpsys package` 取 App 列表、`monkey` 启动、`input keyevent` 发按键
+- 电视管理（v0.6.5）：adb `dumpsys diskstats` / `df /data` 读存储与缓存；`pm list packages -3` 列用户 App；`adb install -r` 装 APK（`INSTALL_FAILED_UPDATE_INCOMPATIBLE` 时先卸载再装）；卸载 / 清缓存 / 清除数据分别用 `adb uninstall` / `pm uninstall --user 0`、`am force-stop` + `pm clear --cache-only`（超时兜底提示改 `pm clear` 清除数据）、`pm clear`；一键清全部缓存用 `pm trim-caches 999G`
+- 视频投电视全屏适配（v0.6.5）：`CastServer.fit_video_to_tv()` 用 ffmpeg 探测分辨率并用 `scale/crop/boxblur/overlay` 或 `-c copy -aspect` 生成适配副本缓存到 `%TEMP%/phonehost_cast_fit/`；电视分辨率用 adb `wm size`（在线时）否则 1920×1080；ffmpeg 为可选依赖（未找到时按原比例播放）
+- 电脑控制手机全屏（v0.6.5）：`ScrcpyOptions` 支持 `--fullscreen`、`--window-borderless`、`--display-orientation 90`；主屏分辨率用 Win32 `EnumDisplaySettingsW` 读取（非 DPI-aware 的 `GetSystemMetrics` 在 150% 缩放下只有逻辑分辨率）
 - 打包版在 150% DPI 屏幕下按可用区域缩放窗口，内容区可滚动
 - **Win11 蓝牙可发现性**：设置 → 蓝牙和其他设备 → 设备 → 「蓝牙设备发现」默认「默认」会隐藏非常见设备，需改为「**高级**」（对应 `HKCU\Software\Microsoft\Windows\CurrentVersion\Bluetooth\AdvancedDiscoveryMode=1`）；同时确认「更多蓝牙设置 → 允许蓝牙设备查找此电脑」已勾选

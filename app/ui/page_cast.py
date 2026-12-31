@@ -10,6 +10,7 @@ from PyQt5.QtGui import QImage, QPixmap
 from PyQt5.QtWidgets import (
     QApplication,
     QCheckBox,
+    QComboBox,
     QFileDialog,
     QFrame,
     QGridLayout,
@@ -214,6 +215,22 @@ class CastPage(QWidget):
         self.dev_hint.setObjectName("Muted")
         self.dev_hint.setWordWrap(True)
         lv.addWidget(self.dev_hint)
+        fill_row = QHBoxLayout()
+        fill_row.setSpacing(8)
+        fill_row.addWidget(QLabel("投电视全屏适配"))
+        self.cmb_fill = QComboBox()
+        self.cmb_fill.addItem("裁边铺满（横屏视频）", "crop")
+        self.cmb_fill.addItem("模糊背景铺满（竖屏视频）", "blur")
+        self.cmb_fill.addItem("拉伸铺满（长视频不转码）", "stretch")
+        self.cmb_fill.addItem("关闭（原比例播放）", "off")
+        self.cmb_fill.setMinimumWidth(190)
+        fill_row.addWidget(self.cmb_fill)
+        fill_row.addStretch(1)
+        lv.addLayout(fill_row)
+        self.fill_hint = QLabel("视频投到电视前按电视分辨率自动铺满（需要本机有 ffmpeg，未检测到时按原比例播放）")
+        self.fill_hint.setObjectName("Muted")
+        self.fill_hint.setWordWrap(True)
+        lv.addWidget(self.fill_hint)
         grid_row.addWidget(left, 1)
 
         # 右列：adb 遥控器
@@ -288,6 +305,37 @@ class CastPage(QWidget):
         rv.addWidget(self.app_hint)
         grid_row.addWidget(right_card, 1)
         root.addLayout(grid_row)
+
+        # ---------------- 电视管理（安装 / 卸载 / 清缓存） ----------------
+        card_mgr = QFrame()
+        card_mgr.setObjectName("Card")
+        mg = QVBoxLayout(card_mgr)
+        mg.setContentsMargins(16, 12, 16, 14)
+        mg.setSpacing(8)
+        mg_title = QLabel("电视管理（adb 已连接）")
+        mg_title.setObjectName("CardTitle")
+        mg.addWidget(mg_title)
+        self.mgr_stor = QLabel("未读取存储信息")
+        self.mgr_stor.setObjectName("Muted")
+        self.mgr_stor.setWordWrap(True)
+        mg.addWidget(self.mgr_stor)
+        mg_row = QHBoxLayout()
+        mg_row.setSpacing(8)
+        self.btn_stor = QPushButton("刷新存储")
+        self.btn_clear_cache = QPushButton("清缓存")
+        self.btn_clear_data = QPushButton("清除数据")
+        self.btn_uninstall = QPushButton("卸载应用")
+        self.btn_install_apk = QPushButton("安装 APK…")
+        self.btn_install_apk.setObjectName("Primary")
+        for b in (self.btn_stor, self.btn_clear_cache, self.btn_clear_data, self.btn_uninstall, self.btn_install_apk):
+            mg_row.addWidget(b)
+        mg_row.addStretch(1)
+        mg.addLayout(mg_row)
+        mg_hint = QLabel("清缓存/卸载/清除数据针对上面选中的电视 App；安装 APK 会把电脑上的 .apk 传到电视自动覆盖安装")
+        mg_hint.setObjectName("Muted")
+        mg_hint.setWordWrap(True)
+        mg.addWidget(mg_hint)
+        root.addWidget(card_mgr)
 
         # ---------------- 媒体库文件夹 ----------------
         card2 = QFrame()
@@ -395,6 +443,11 @@ class CastPage(QWidget):
         self.btn_apps.clicked.connect(self._on_refresh_apps)
         self.btn_launch.clicked.connect(self._on_launch_app)
         self.app_list.itemDoubleClicked.connect(lambda _it: self._on_launch_app())
+        self.btn_stor.clicked.connect(self._on_refresh_storage)
+        self.btn_clear_cache.clicked.connect(self._on_clear_cache)
+        self.btn_clear_data.clicked.connect(self._on_clear_data)
+        self.btn_uninstall.clicked.connect(self._on_uninstall_app)
+        self.btn_install_apk.clicked.connect(self._on_install_apk)
         self.dev_list.itemClicked.connect(self._on_dev_clicked)
         self.btn_clear_log.clicked.connect(self.log_view.clear)
         self.log_signal.connect(self._append_log)
@@ -403,6 +456,7 @@ class CastPage(QWidget):
         self.progress_signal.connect(self._apply_progress)
         self._poll.timeout.connect(self._on_poll)
         self.chk_autoscan.stateChanged.connect(self._apply_autoscan)
+        self.cmb_fill.currentIndexChanged.connect(self._apply_fill_mode)
 
     def _apply_autoscan(self, *_a):
         # 自动搜索：开启时启动轮询，关闭时停掉轮询（仍可手动点「搜索电视」）
@@ -415,9 +469,32 @@ class CastPage(QWidget):
             if self._poll.isActive():
                 self._poll.stop()
 
+    def _apply_fill_mode(self, *_a):
+        mode = self.cmb_fill.currentData() or "crop"
+        cfg = config.load()
+        cfg["cast_fill_mode"] = mode
+        cfg["cast_autofill"] = (mode != "off")
+        config.save(cfg)
+        s = self.server
+        if s is not None and s.running:
+            try:
+                s.apply_fill_config(mode, mode != "off")
+            except Exception:  # noqa: BLE001
+                pass
+        self._append_log("## 投电视全屏适配：" + {"crop": "裁边铺满", "blur": "模糊背景铺满",
+                                               "stretch": "拉伸铺满（不转码）", "off": "关闭"}.get(mode, mode))
+
     def _load_prefs(self):
         cfg = config.load()
         self.chk_autoscan.setChecked(bool(cfg.get("cast_autoscan", True)))
+        _fm = str(cfg.get("cast_fill_mode", "crop") or "crop")
+        if not cfg.get("cast_autofill", True):
+            _fm = "off"
+        _i = self.cmb_fill.findData(_fm)
+        if _i >= 0:
+            self.cmb_fill.blockSignals(True)
+            self.cmb_fill.setCurrentIndex(_i)
+            self.cmb_fill.blockSignals(False)
         dirs = cfg.get("cast_dirs", []) or []
         if isinstance(dirs, list):
             self._set_dirs_text([str(x) for x in dirs if x])
@@ -426,6 +503,9 @@ class CastPage(QWidget):
         try:
             cfg = config.load()
             cfg["cast_autoscan"] = bool(self.chk_autoscan.isChecked())
+            _fm = self.cmb_fill.currentData() or "crop"
+            cfg["cast_fill_mode"] = _fm
+            cfg["cast_autofill"] = (_fm != "off")
             dirs = list(self.server.library.dirs) if self.server is not None else []
             cfg["cast_dirs"] = dirs
             config.save(cfg)
@@ -451,6 +531,11 @@ class CastPage(QWidget):
         cfg = config.load()
         try:
             self.server.library.set_dirs([str(x) for x in (cfg.get("cast_dirs", []) or []) if x])
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            # 视频投电视自动全屏适配（默认开启，模式 crop/blur/stretch/off）
+            self.server.apply_fill_config(cfg.get("cast_fill_mode", "crop"), bool(cfg.get("cast_autofill", True)))
         except Exception:  # noqa: BLE001
             pass
         ok = self.server.start()
@@ -702,6 +787,169 @@ class CastPage(QWidget):
                 err = r[1] if isinstance(r, tuple) and len(r) > 1 else r
                 self._append_log(f"## 打开 {pkg} 失败：{str(err)[:140]}")
         self._run_bg(lambda: s.adb_launch(serial, pkg), back)
+
+    # ------------------------------------------------------------------ 电视管理（安装/卸载/清缓存）
+    @staticmethod
+    def _fmt_sz(n) -> str:
+        try:
+            n = float(n or 0)
+        except (TypeError, ValueError):
+            return "0 B"
+        for u in ("B", "KB", "MB", "GB", "TB"):
+            if n < 1024 or u == "TB":
+                return f"{n:.0f} {u}" if u == "B" else f"{n:.1f} {u}"
+            n /= 1024.0
+        return f"{n:.1f} TB"
+
+    def _mgr_serial(self) -> str:
+        if self._adb_serial:
+            return self._adb_serial
+        if self.server is not None:
+            try:
+                devs = self.server.adb_tv_list()
+            except Exception:  # noqa: BLE001
+                devs = []
+            if devs:
+                self._adb_serial = str(devs[0].get("serial") or "")
+        return self._adb_serial
+
+    def _on_refresh_storage(self):
+        if self.server is None:
+            self._append_log("## 请先启动投屏服务")
+            return
+        serial = self._mgr_serial()
+        if not serial:
+            self.mgr_stor.setText("先连接 Android 电视（上方填电视 IP 点「连接」）")
+            return
+        s = self.server
+        self.mgr_stor.setText("正在读取电视存储信息…")
+
+        def back(r):
+            if not isinstance(r, dict) or not r.get("ok"):
+                self.mgr_stor.setText("读取存储失败：" + str((r or {}).get("error") or "未知")[:120])
+                return
+            parts = []
+            if r.get("total"):
+                parts.append(f"存储：已用 {self._fmt_sz(r.get('used'))} / 共 {self._fmt_sz(r.get('total'))}，剩余 {self._fmt_sz(r.get('free'))}")
+            if r.get("cache"):
+                parts.append(f"应用缓存：{self._fmt_sz(r.get('cache'))}")
+            if r.get("app_data"):
+                parts.append(f"应用数据：{self._fmt_sz(r.get('app_data'))} · 应用大小：{self._fmt_sz(r.get('app_size'))}")
+            self.mgr_stor.setText("  |  ".join(parts) or "存储信息为空")
+            self._append_log("## 电视存储：" + ("  ".join(parts) or "空"))
+
+        self._run_bg(lambda: s.adb_storage(serial), back)
+
+    def _selected_pkg(self) -> str:
+        it = self.app_list.currentItem()
+        if it is None:
+            return ""
+        return str(it.data(Qt.UserRole) or "")
+
+    def _on_clear_cache(self):
+        if self.server is None:
+            return
+        pkg = self._selected_pkg()
+        if not pkg:
+            self._append_log("## 先在 App 列表里选中一个电视 App")
+            return
+        if QMessageBox.question(self, "清理缓存", f"清理「{pkg}」的缓存？（不会删除数据）") != QMessageBox.Yes:
+            return
+        s = self.server
+        serial = self._mgr_serial()
+
+        def back(r):
+            if isinstance(r, dict) and r.get("ok"):
+                self._append_log(f"## 已清理缓存：{pkg}")
+                self._on_refresh_storage()
+                return
+            if isinstance(r, dict) and r.get("need_full"):
+                ans = QMessageBox.question(
+                    self, "只清缓存不可用",
+                    f"{r.get('error') or '这台设备不支持只清缓存'}\n\n是否改为「清除数据」？（会清空该 App 的数据和缓存）",
+                )
+                if ans == QMessageBox.Yes:
+                    self._run_bg(lambda: s.adb_clear_data(serial, pkg), self._after_clear_data(pkg))
+                return
+            self._append_log(f"## 清理缓存失败：{str((r or {}).get('error') or r)[:160]}")
+
+        self._run_bg(lambda: s.adb_clear_cache(serial, pkg), back)
+
+    def _after_clear_data(self, pkg: str):
+        def back(r):
+            if isinstance(r, dict) and r.get("ok"):
+                self._append_log(f"## 已清除数据：{pkg}")
+                self._on_refresh_storage()
+            else:
+                self._append_log(f"## 清除数据失败：{str((r or {}).get('error') or r)[:160]}")
+        return back
+
+    def _on_clear_data(self):
+        if self.server is None:
+            return
+        pkg = self._selected_pkg()
+        if not pkg:
+            self._append_log("## 先在 App 列表里选中一个电视 App")
+            return
+        if QMessageBox.question(
+            self, "清除数据",
+            f"确定清除「{pkg}」的全部数据与缓存？\n该 App 的登录状态/设置会丢失，下次打开需重新设置。",
+        ) != QMessageBox.Yes:
+            return
+        s = self.server
+        serial = self._mgr_serial()
+        self._run_bg(lambda: s.adb_clear_data(serial, pkg), self._after_clear_data(pkg))
+
+    def _on_uninstall_app(self):
+        if self.server is None:
+            return
+        pkg = self._selected_pkg()
+        if not pkg:
+            self._append_log("## 先在 App 列表里选中一个电视 App")
+            return
+        if QMessageBox.question(self, "卸载应用", f"确定从电视卸载「{pkg}」？") != QMessageBox.Yes:
+            return
+        s = self.server
+        serial = self._mgr_serial()
+
+        def back(r):
+            if isinstance(r, tuple) and r and r[0]:
+                self._append_log(f"## 已卸载：{pkg}")
+                self._on_refresh_apps()
+                self._on_refresh_storage()
+            else:
+                err = r[1] if isinstance(r, tuple) and len(r) > 1 else r
+                self._append_log(f"## 卸载 {pkg} 失败：{str(err)[:160]}")
+
+        self._run_bg(lambda: s.adb_uninstall(serial, pkg), back)
+
+    def _on_install_apk(self):
+        if self.server is None:
+            self._append_log("## 请先启动投屏服务")
+            return
+        serial = self._mgr_serial()
+        if not serial:
+            self._append_log("## 先连接 Android 电视（填电视 IP 点「连接」）")
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "选择要安装到电视的 APK", "", "Android 安装包 (*.apk)")
+        if not path:
+            return
+        s = self.server
+        self._append_log(f"## 正在安装 APK 到电视：{os.path.basename(path)} …")
+        self.mgr_stor.setText("正在安装 APK 到电视…")
+
+        def back(r):
+            if isinstance(r, dict) and r.get("ok"):
+                self._append_log(f"## 已安装到电视：{r.get('name') or os.path.basename(path)}")
+                self.mgr_stor.setText(f"已安装：{r.get('name') or os.path.basename(path)}")
+                self._on_refresh_apps()
+                self._on_refresh_storage()
+            else:
+                err = (r or {}).get("text") or (r or {}).get("error") or str(r)
+                self._append_log(f"## 安装 APK 失败：{str(err)[:200]}")
+                self.mgr_stor.setText("安装失败：" + str(err)[:120])
+
+        self._run_bg(lambda: s.adb_install(serial, path), back)
 
     def _send_tv_key(self, key: str):
         if self.server is None:
