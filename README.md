@@ -8,9 +8,41 @@
 - **手机控制电脑**：手机浏览器扫码，或安装 Android App 经 **Wi-Fi / 蓝牙** 直连，实时查看并触控电脑桌面
 - **远程控制（公网）**：双方只要能上网（不同 Wi-Fi、4G/5G 均可）就能控制，桌面端一键开公网隧道并给出带访问令牌的 https 地址
 
-> 当前版本 **v0.6.3**（App v1.4.0）：**① 公网隧道操作延迟大幅降低**（ack 窗口从「1 帧在途」改为管道化——补丁最多 4 帧在途、整帧仍 1 帧；操作输入可绕开窗口立刻补一帧；按实测带宽自动在 800/1000/1152/1280px 档位间升降，且每次调整只在整帧样本上测带宽，不再把正常网络误判成 1KB/s）；**② 阿里云电脑报 `Could not load PyInstaller's embedded PKG archive`** 是 exe 被拷贝截断/损坏（不是程序 bug），文档给出 SHA256 校验与改名复制指引，同时 exe 已重编并附校验值。
+> 当前版本 **v0.6.4**（App v1.4.0）：**新增「电视投屏」——手机和电脑都能访问并控制电视**。电脑端新增「电视投屏」页签：① 电脑当 DLNA 媒体服务器（电视的「媒体 / 视频 / 本地媒体」应用能直接搜到并播放电脑上的视频）；② 生成手机 / 电脑通用的投屏控制页 `/cast`（视频直推、媒体库、电视发现、播放控制、Android 电视 adb 遥控/开 App）；③ 手机「手机控制电脑」页面顶部工具栏新增「投屏」按钮，点开即用同一套投屏控制页（经公网隧道/手机 App 也能用）。
 >
-> v0.6.2 已修复：天翼云电脑等精简环境不再弹 DLL 错误（纯 Python 生成 OpenSSH ed25519 私钥、随包附带配套 `libcrypto.dll`、ssh 启动前验证可运行、检测到 DLL 冲突自动换候选或禁用 ssh 改走 cloudflared、全局 `SetErrorMode` 抑制系统模态框）；公网连接后手机画面实时更新（检测到隧道客户端自动切低带宽清晰档 + 页面 ack 流控）。v0.6.1 已修复：换电脑后手机 App 搜不到/连不上新电脑蓝牙；其他电脑公网隧道一直不成功。v0.6.0 基础能力保留：**远程访问（公网）** —— 电脑自动建立公网隧道（serveo.net SSH 反向隧道，自动回退 pinggy / localhost.run / 内置 cloudflared），生成带随机访问令牌的 https 地址；手机在任意网络（Wi-Fi / 4G / 5G）打开该地址（或 App 里粘贴该地址）即可控制电脑。访问令牌保护：公网请求无令牌一律 403，局域网 / USB / 蓝牙直连保持免密。
+> v0.6.3 已实现：公网隧道低延迟（ack 管道化窗口 + 操作输入绕开窗口 + 整帧带宽自适应档位）；v0.6.2 已修复天翼云电脑等精简环境 DLL 冲突弹出的崩溃（纯 Python 生成 OpenSSH 密钥、随包 `libcrypto.dll`、ssh 候选校验、`SetErrorMode`）与公网画面实时更新；v0.6.1 修复换电脑后蓝牙与公网隧道；v0.6.0 起支持远程访问（公网隧道 + 随机访问令牌 `?k=`，公网请求无令牌 403，局域网/USB/蓝牙免密）。
+
+### v0.6.4 · 电视投屏（手机 / 电脑都能访问控制电视）
+
+**新增能力**
+
+- **电脑端「电视投屏」页签（`app/ui/page_cast.py`）**：侧边栏第三项。启动后本机即为 DLNA 媒体服务器（设备名 `PhoneHost Media Server`）；页面给出投屏控制页地址与二维码（可复制 / 浏览器打开）；列出局域网 DLNA 电视与投屏设备（可搜索 / 每 20s 自动搜索，点选目标电视）；右侧是 Android 电视 adb 遥控器（方向键 / OK / 返回 / 主页 / 菜单 / 音量 / 静音 / 电源 / 播放暂停 / 上一集下一集）+ 电视 App 列表（点一下在电视上打开）；下方管理媒体库文件夹（浏览 / 添加 / 刷新）
+- **DLNA / UPnP AV 媒体库（`app/core/cast_server.py`）**：SSDP 广播 + M-SEARCH/Notify 应答 + ContentDirectory:1（Browse）/ ConnectionManager:1 的 SCPD 与 SOAP 控制。电视按虚拟目录树浏览：`视频 / 音频 / 图片 → 文件夹 → 文件`，条目 `<res>` 指向本机 `/cast/dlna/<id>/<文件名>`，**支持 HTTP Range**（可拖进度条、分段缓冲）；用户媒体目录与本机配置文件（`cast_dirs`）持久化
+- **投屏控制页 `/cast`（手机 / 电脑 / 电视浏览器通用）**：
+  - **视频直推**：浏览器选视频 → 按 256KB 分块上传到电脑（`/cast/api/input`，`X-Grant / X-Offset`）→ 点「在电视上播放」，电视从电脑 `/cast/video/<grantId>/<名字>` 按 Range 拉流播放；本地预览用 object URL，不额外占带宽
+  - **媒体库**：浏览电脑上的视频并一键投到电视（顶部 `全部 / 文件夹` 切换、可返回全部）
+  - **电视设备**：局域网 DLNA 发现结果（`MediaRenderer` 优先标记「可投屏」）+ Android 电视 adb 连接入口
+  - **遥控器**：adb 方向键/OK/返回/主页/菜单/音量/电源/播放暂停等 + 电视 App 列表一键启动
+  - **底部播放控制条**：暂停/播放、停止、快进/后退 30 秒、点进度条跳转，每 2s 轮询播放状态
+- **投屏到电视的两条协议路径**：① UPnP AVTransport/RenderingControl（读电视描述里的真实 controlURL 与 SCPD 动作，SOAP `SetAVTransportURI` → `Play`，兼容元数据带/不带与默认端口 `49152` 兜底）；② DIAL 兜底（`8008/8009` 探测 `/ssdp/device-desc.xml`，POST `/apps/<app>` 带 `v=<url>` 拉起电视端播放器）。控制动作：`play/pause/stop/seek/seekrel/vol/mute/next/prev/position`
+- **手机 / 电脑访问电视**：`app/core/reverse_server.py` 把 `/cast` 与 `/cast/*` 代理到本机 `127.0.0.1:8654`（CastServer 绑定 `0.0.0.0`，局域网 IP 与回环都通）；`手机控制电脑`页面顶部悬浮工具栏新增「投屏」按钮，点开是全屏 iframe 投屏面板（`返回电脑画面` 关闭）。公网隧道下 iframe 自带 `?k=` 令牌，但 websockets 17 不接受带请求体的 HTTP POST，所以**页内 POST 改走同一条 WebSocket 的 `cast_req` RPC**（外层页面 `__phCastRpc` 桥接，服务端 `_cast_rpc` 在后台线程转发），局域网 / 公网 / 手机 App 全部可用
+
+**使用步骤**
+
+1. 电脑端打开「电视投屏」页签 → 点「启动投屏服务」
+2. 电脑 / 手机浏览器打开页面上给出的地址（手机可扫二维码），或直接用手机 App 的`手机控制电脑`页面点顶部「投屏」
+3. 投屏到 DLNA 电视：在「电视设备」页点「重新搜索」，选中电视 → 到「视频直推」选一个视频 → 点「在电视上播放」；或直接让电视的「媒体/视频」应用搜 `PhoneHost Media Server` 浏览播放
+4. 遥控 Android 电视：电视打开「开发者选项 → ADB 调试」→ 在「电视设备」页填电视 IP（网络 ADB 默认 5555）点「连接」→ 到「遥控器」页按键 / 打开电视上的 App
+5. 电视搜不到媒体库：确认电视与电脑同一 Wi-Fi；Windows 防火墙弹窗选「专用网络」允许；部分电视需在「媒体」应用里选「网络媒体 / DLNA」手动刷新
+
+**注意**
+
+- 投屏控制页与 CastServer 同端口（8654），电脑端启动投屏服务后保持该页签程序运行即可；停止服务后手机端「投屏」按钮仍可打开页面但会提示「电脑端未启动投屏服务」
+- 未发现真实 DLNA 渲染器时投屏会明确报错「没有发现可投屏的电视（DLNA 渲染器）」，此时可用电视自身媒体应用拉取本机媒体库，或改用 adb 遥控
+- 本机无真实电视可测：DLNA 媒体库被电视发现、UPnP 投屏实机行为、DIAL 兜底、adb 实机连接需在真实电视上验证（已在代码中按标准协议实现并做本地协议自测）
+- **exe 校验（v0.6.4 最新）**：`dist/手机主机管家.exe` 为 **80,954,883 字节**，SHA256 `124faabc1ebd22973ab3df76129fd0ef6081f13c94fa79d5c055606051eccd1f`；在云电脑上执行 `certutil -hashfile 手机主机管家.exe SHA256` 应得到完全相同的值，大小不对就是没拷完整
+
+### v0.6.3 · 公网隧道低延迟 + 阿里云电脑 exe 校验
 
 ### v0.6.3 · 公网隧道低延迟 + 阿里云电脑 exe 校验
 
@@ -31,7 +63,7 @@
   - 重新拷贝完整的 `dist/手机主机管家.exe`（先传网盘/共享目录，不要直接拖拽中断）；**不要用旧的、小了几 MB 的残缺文件**
   - 在阿里云电脑上右键 exe → 属性，核对「大小」是否与本机一致；或执行 `certutil -hashfile 手机主机管家.exe SHA256` 与本机比对
   - 若云电脑禁止运行桌面路径的 exe，先放到 `D:\PhoneHost\` 这类普通目录再双击；exe 已无签名，若被安全软件隔离会同样报包体错误，需要把该 exe 加入信任
-- **exe 校验**：`dist/手机主机管家.exe` 为 **80,866,906 字节**，SHA256 `c83fdb905ff5640edebe4f26522d62f963b216267443ec39cca6fc362628437b`（在云电脑上执行 `certutil -hashfile 手机主机管家.exe SHA256` 应得到完全相同的值；大小不对就是没拷完整）
+- **exe 校验（v0.6.3 时的值）**：`dist/手机主机管家.exe` 为 **80,866,906 字节**，SHA256 `c83fdb905ff5640edebe4f26522d62f963b216267443ec39cca6fc362628437b`（v0.6.4 重新打包后请以 v0.6.4 章节的校验值为准）
 
 ### v0.6.2 · 云电脑 DLL 冲突修复 + 公网隧道画面实时更新
 
@@ -273,13 +305,15 @@ app/
     device_probe.py   # MTP/WPD 设备探测、品牌识别与开启 USB 调试步骤
     screen_capture.py # GDI BitBlt 抓屏 + JPEG 编码（ctypes）
     input_inject.py   # SendInput 键鼠/文本注入（ctypes）
-    reverse_server.py # 本地 HTTP + WebSocket 服务：内嵌页面、推送画面、回传触控
+    reverse_server.py # 本地 HTTP + WebSocket 服务：内嵌页面、推送画面、回传触控、/cast 代理与投屏 RPC 桥
+    cast_server.py    # 电视投屏：DLNA MediaServer + SSDP 发现 + /cast 控制页 + 视频分块上传/Range 拉流 + UPnP/Dial 投屏 + adb 电视遥控
     remote_tunnel.py  # 公网远程访问隧道：ssh 反向隧道（serveo/localhost.run/pinggy）+ cloudflared 兜底
     tunnel_server.py  # 蓝牙 RFCOMM 多路复用隧道服务端（手机无 Wi-Fi 也能用）
   ui/
     main_window.py    # 主窗口 + 侧边栏导航
     page_scrcpy.py    # 「电脑控制手机」页签
     page_reverse.py   # 「手机控制电脑」页签（含蓝牙直连 / 远程访问（公网）开关）
+    page_cast.py      # 「电视投屏」页签（DLNA 媒体库 / 设备发现 / adb 遥控 / 投屏控制页二维码）
     usb_debug_dialog.py # USB 调试开启指南（自动检测）
     wireless_dialog.py# 无线连接向导
     styles.py         # 深色渐变主题样式 + 自绘复选框图标
@@ -308,5 +342,6 @@ dist/手机主机管家.exe  # 打包产物
 - 蓝牙隧道帧格式（单字节类型 + 4 字节大端长度 + 载荷）：`H` 握手 / `O` OPEN(cid+端口) / `D` DATA(cid+字节) / `C` CLOSE(cid)；电脑端按 cid 建到 `127.0.0.1:8765` 的 TCP 连接并双向转发
 - 远程访问（公网）：`remote_tunnel.py` 起 `ssh -tt -F NUL -R 80:127.0.0.1:<端口>` 反向隧道（serveo.net → pinggy.io → localhost.run，serveo 443 兜底，最后用内置 cloudflared），独立读线程从输出解析 `https://…` 公网地址；内置 `vendor/ssh/ssh.exe`、`ssh-keygen.exe`、`libcrypto.dll`（`_MEIPASS/ssh/`），首次自动用**纯 Python** 生成专用 `tunnel_ed25519` 密钥（不依赖 ssh-keygen.exe，规避云电脑 DLL 冲突）；`_find_ssh` 先跑 `ssh -V` 验证候选可用，坏 ssh 自动换候选 / 退 cloudflared；`main.py` 与隧道启动前 `SetErrorMode` 抑制加载失败模态框；`ReverseServer.access_token` 校验公网代理请求（`X-Forwarded-For`/`CF-Connecting-Ip` 等）的 `?k=` 令牌，缺失即 HTTP 403 / WS 1008；页面 JS 从 URL 取 `k` 存 sessionStorage 并拼到 `wss://…/ws?k=`
 - 公网隧道流控：识别隧道客户端后自动切低带宽档（1280px WebP q55 + PHU1 增量补丁、4fps、单帧 ≤48KB），页面每画完一帧回 `ack`，服务端 1 帧在途窗口 + 3s 超时丢旧帧，6s 无 ack 的旧缓存页面自动降级为 22KB/s 字节预算，避免 ssh 通道积压导致「能操作但画面不动」
+- 电视投屏：`cast_server.py` 用标准库 `ThreadingHTTPServer` 起在 `0.0.0.0:8654`，同时做 DLNA MediaServer（SSDP `239.255.255.250:1900` + ContentDirectory/ConnectionManager SOAP）与 `/cast` 控制页；SSDP 发现本机作为搜索方向子网 `.255` + 组播发 M-SEARCH，抓设备描述解析 `friendlyName/modelName` 并解析 AVTransport/RenderingControl 的 controlURL 与 SCPD 动作；视频直推上传落盘在 `%TEMP%/phonehost_cast/<grantId>.bin`，`publish` 进媒体库后电视按 Range 拉流；adb 通过随包 adb 连 `ip:5555`，`pm list packages -3` + `dumpsys package` 取 App 列表、`monkey` 启动、`input keyevent` 发按键
 - 打包版在 150% DPI 屏幕下按可用区域缩放窗口，内容区可滚动
 - **Win11 蓝牙可发现性**：设置 → 蓝牙和其他设备 → 设备 → 「蓝牙设备发现」默认「默认」会隐藏非常见设备，需改为「**高级**」（对应 `HKCU\Software\Microsoft\Windows\CurrentVersion\Bluetooth\AdvancedDiscoveryMode=1`）；同时确认「更多蓝牙设置 → 允许蓝牙设备查找此电脑」已勾选

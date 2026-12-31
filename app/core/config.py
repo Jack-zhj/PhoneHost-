@@ -8,7 +8,7 @@ from typing import Any, Dict
 
 APP_NAME = "PhoneHost"
 APP_TITLE = "手机主机管家"
-APP_VERSION = "0.6.3"
+APP_VERSION = "0.6.4"
 
 
 def config_dir() -> str:
@@ -40,6 +40,8 @@ DEFAULTS: Dict[str, Any] = {
     "reverse_auto_width": True,
     "reverse_bluetooth": True,
     "reverse_remote": False,
+    "cast_autoscan": True,
+    "cast_dirs": [],
 }
 
 

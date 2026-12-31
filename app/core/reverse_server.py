@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import io
 import json
 import os
@@ -25,6 +26,8 @@ from websockets.datastructures import Headers
 from websockets.http11 import Response
 
 from .input_inject import InputInjector
+
+CAST_PROXY_PORT = 8654   # 与本机 CastServer 默认端口一致（电视投屏页 /cast）
 from .screen_capture import ScreenCapturer
 
 PAGE = r"""<!doctype html>
@@ -78,6 +81,7 @@ PAGE = r"""<!doctype html>
   <b id="status">连接中…</b>
   <button class="btn" id="btnKb">键盘</button>
   <button class="btn" id="btnKeys">按键</button>
+  <button class="btn" id="btnCast">投屏</button>
   <button class="btn" id="btnRight">右键</button>
   <button class="btn" id="btnRot">旋转</button>
   <button class="btn" id="btnFit">铺满</button>
@@ -95,6 +99,13 @@ PAGE = r"""<!doctype html>
   <button data-k="ArrowDown">↓</button>
   <button data-k="ArrowLeft">←</button>
   <button data-k="ArrowRight">→</button>
+</div>
+<div id="castWrap" style="position:fixed;inset:0;z-index:40;background:#080b10;display:none;flex-direction:column">
+  <div style="display:flex;align-items:center;gap:8px;padding:calc(8px + env(safe-area-inset-top)) 12px 8px;background:rgba(12,16,23,.96);border-bottom:1px solid #1c2532">
+    <b style="flex:1;font-size:14px;color:#e6edf3">📺 电视投屏</b>
+    <button class="btn" id="btnCastClose">返回电脑画面</button>
+  </div>
+  <iframe id="castFrame" style="flex:1;border:0;width:100%;background:#080b10" allow="fullscreen; autoplay"></iframe>
 </div>
 <div id="toast"></div>
 <script>
@@ -170,6 +181,29 @@ PAGE = r"""<!doctype html>
   function setStatus(t,ok){ statusEl.textContent=t; statusEl.style.color=ok?'#4ade80':'#f5c76b'; }
   function send(o){ if(ws && ws.readyState===1){ ws.send(JSON.stringify(o)); } }
 
+  // ---------- 投屏页 RPC 桥：iframe 里的 /cast 页把 POST 等请求交给外层页面，
+  // 走同一条 WebSocket 转发到电脑端（公网隧道 / 手机 App 下 iframe 的 fetch 带不上令牌、
+  // 且隧道对带请求体的 POST 支持不好，走 WS 就都通了） ----------
+  var castPending={}, castSeq=0;
+  function b64utf8(s){
+    try{
+      var u8=new TextEncoder().encode(s||''), bin='', CH=0x8000;
+      for(var i=0;i<u8.length;i+=CH){ bin+=String.fromCharCode.apply(null,u8.subarray(i,i+CH)); }
+      return btoa(bin);
+    }catch(e){ try{ return btoa(unescape(encodeURIComponent(s||''))); }catch(e2){ return ''; } }
+  }
+  window.__phCastRpc=function(method,path,headers,bodyText){
+    return new Promise(function(resolve){
+      if(!ws || ws.readyState!==1){ resolve({status:503,text:JSON.stringify({ok:false,error:'电脑画面未连接'})}); return; }
+      var id=++castSeq;
+      castPending[id]=resolve;
+      send({type:'cast_req',id:id,method:method||'GET',path:path||'/cast',headers:headers||{},body:bodyText?b64utf8(bodyText):''});
+      setTimeout(function(){
+        if(castPending[id]){ delete castPending[id]; resolve({status:504,text:JSON.stringify({ok:false,error:'投屏请求超时'})}); }
+      }, 60000);
+    });
+  };
+
   // ---------- 旋转与铺满布局 ----------
   function isPortrait(){ return window.innerHeight >= window.innerWidth; }
   function wantedRot(){
@@ -231,7 +265,14 @@ PAGE = r"""<!doctype html>
     ws.onerror=function(){ setStatus('连接异常',false); };
     ws.onmessage=function(ev){
       if(typeof ev.data==='string'){
-        try{ var m=JSON.parse(ev.data); if(m.type==='size'&&m.w&&m.h){ sw=m.w; sh=m.h; layout(); } }catch(e){}
+        try{
+          var m=JSON.parse(ev.data);
+          if(m.type==='size'&&m.w&&m.h){ sw=m.w; sh=m.h; layout(); }
+          else if(m.type==='cast_res'){
+            var cb=castPending[m.id];
+            if(cb){ delete castPending[m.id]; cb({status:m.status,text:m.text||''}); }
+          }
+        }catch(e){}
         return;
       }
       // 二进制协议：
@@ -667,8 +708,31 @@ PAGE = r"""<!doctype html>
     window.visualViewport.addEventListener('resize', function(){ layout(); });
   }
 
+  // ---------- 投屏面板：手机/电脑直接在此控制电视（iframe 内是电脑端 /cast 投屏控制页） ----------
+  var castOpen=false;
+  function setCastOpen(on){
+    castOpen=!!on;
+    var w=document.getElementById('castWrap');
+    var f=document.getElementById('castFrame');
+    if(on){
+      if(!f.getAttribute('src')){
+        // 公网隧道下页面需要带访问令牌（?k=），iframe 同源同样要带，否则 403
+        f.src='/cast?from=app'+(ACCESS_K?('&k='+encodeURIComponent(ACCESS_K)):'');
+      }
+      w.style.display='flex';
+      if(APP_HUD.el){ appHudSet(true); }
+    } else {
+      w.style.display='none';
+    }
+  }
+  var btnCast=document.getElementById('btnCast');
+  if(btnCast){ btnCast.onclick=function(){ setCastOpen(true); }; }
+  var btnCastClose=document.getElementById('btnCastClose');
+  if(btnCastClose){ btnCastClose.onclick=function(){ setCastOpen(false); layout(); }; }
+  // 投屏面板打开时：触摸事件不要穿透到电脑画面（stage 的手势会被 iframe 盖住，天然隔离；这里只显示/收起工具栏）
+  document.addEventListener('keydown', function(ev){ if(ev.key==='Escape' && castOpen){ setCastOpen(false); } });
   // 调试/自动化测试用
-  window.__ph={toScreen:toScreen, layoutInfo:function(){ return L; }, state:function(){ return {sw:sw,sh:sh,rotPref:rotPref,fit:fitMode,rightMode:rightMode,app:!!APP,dpr:window.devicePixelRatio||1,hudHidden:document.getElementById('hud').classList.contains('hide')}; }, showHud:appHudSet};
+  window.__ph={toScreen:toScreen, castOpen:function(){ return castOpen; }, layoutInfo:function(){ return L; }, state:function(){ return {sw:sw,sh:sh,rotPref:rotPref,fit:fitMode,rightMode:rightMode,app:!!APP,dpr:window.devicePixelRatio||1,hudHidden:document.getElementById('hud').classList.contains('hide')}; }, showHud:appHudSet};
 
   layout();
   connect();
@@ -703,6 +767,7 @@ class ReverseServer:
         self._injector = InputInjector()
         self._clients: Set = set()
         self._viewports: Dict[object, tuple] = {}
+        self._ws_locks: Dict[object, asyncio.Lock] = {}   # 同一 ws 的发送互斥（帧 / RPC 响应）
         self._capture_lock = threading.Lock()
         self.running = False
         # 蓝牙清晰档：RFCOMM 实测持续吞吐约 60~70 KB/s（忙碌时 ~22 KB/s），推整屏 JPEG 只能压到很糊。
@@ -902,11 +967,109 @@ class ReverseServer:
         headers["Cache-Control"] = "no-store"
         return Response(403, "Forbidden", headers, body)
 
+    # ------------------------------------------------------------------ 投屏代理（/cast → CastServer）
+    @staticmethod
+    def _cast_http(method: str, path: str, headers: Optional[Dict[str, str]] = None,
+                   body: bytes = b""):
+        """把一次 /cast* 请求同步转发到本机 CastServer（127.0.0.1:8654），返回 (状态码, 头列表, 响应字节)。"""
+        import http.client
+
+        method = (method or "GET").upper()
+        if method not in ("GET", "POST", "HEAD"):
+            method = "GET"
+        http_headers: Dict[str, str] = {}
+        for k, v in (headers or {}).items():
+            if str(k).lower() in ("content-length", "transfer-encoding", "connection", "host"):
+                continue
+            http_headers[str(k)] = str(v)
+        conn = None
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", CAST_PROXY_PORT, timeout=120.0)
+            data = body if method == "POST" else None
+            conn.request(method, path, body=data, headers=http_headers)
+            resp = conn.getresponse()
+            out = resp.read()
+            return resp.status, resp.getheaders(), out
+        except Exception as e:  # noqa: BLE001
+            fail = json.dumps({"ok": False, "error": f"投屏服务未启动或不可达：{e}"},
+                              ensure_ascii=False).encode("utf-8")
+            return 502, [("Content-Type", "application/json; charset=utf-8")], fail
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+    async def _proxy_cast(self, request):
+        """把「电视投屏」iframe 的 /cast* GET 请求（页面 / 状态 / 视频 Range）转发到本机 CastServer。
+
+        POST 带请求体的部分由 websockets 库拒绝（它认为握手请求没有 body），
+        所以页内 POST 改走同一条 WebSocket 的 `cast_req` RPC（见 `_cast_rpc`）。
+        """
+        path = request.path or "/cast"
+        headers: Dict[str, str] = {}
+        try:
+            for k, v in request.headers.raw_items():
+                headers[k] = v
+        except Exception:  # noqa: BLE001
+            pass
+        loop = asyncio.get_event_loop()
+        code, hdr_list, data = await loop.run_in_executor(
+            None, self._cast_http, getattr(request, "method", "GET") or "GET", path, headers, b"")
+        h = Headers()
+        for k, v in (hdr_list or []):
+            kl = str(k).lower()
+            if kl in ("transfer-encoding", "connection", "content-length", "content-encoding"):
+                continue
+            h[k] = str(v)
+        if "Content-Type" not in h:
+            h["Content-Type"] = "application/json; charset=utf-8"
+        h["Content-Length"] = str(len(data))
+        h["Cache-Control"] = "no-store"
+        return Response(code, "OK" if code < 400 else "Error", h, data)
+
+    async def _cast_rpc(self, ws, msg):
+        """页面内 `__phCastRpc` 发来的投屏控制 RPC：在后台线程转发给 CastServer，再把响应文本发回。"""
+        rid = msg.get("id")
+        try:
+            raw = msg.get("body") or ""
+            body = base64.b64decode(raw) if raw else b""
+        except Exception:  # noqa: BLE001
+            body = b""
+        headers = msg.get("headers") if isinstance(msg.get("headers"), dict) else {}
+        loop = asyncio.get_event_loop()
+        try:
+            code, _h, data = await loop.run_in_executor(
+                None, self._cast_http, str(msg.get("method") or "GET"),
+                str(msg.get("path") or "/cast"), headers, body)
+            text = data.decode("utf-8", "replace")
+        except Exception as e:  # noqa: BLE001
+            code, text = 502, json.dumps({"ok": False, "error": f"投屏服务异常：{e}"},
+                                         ensure_ascii=False)
+        payload = json.dumps({"type": "cast_res", "id": rid, "status": code, "text": text},
+                             ensure_ascii=False)
+        try:
+            async with self._ws_lock(ws):
+                await asyncio.wait_for(ws.send(payload), timeout=15.0)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _ws_lock(self, ws) -> asyncio.Lock:
+        """同一 WebSocket 的发送互斥锁（websockets 17 的 send 不能并发调用）。"""
+        lock = self._ws_locks.get(ws)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._ws_locks[ws] = lock
+        return lock
+
     async def _process_request(self, connection, request):
         denied = self._deny_public(request)
         if denied is not None:
             return denied
         base = (request.path or "").split("?", 1)[0]
+        if base == "/cast" or base.startswith("/cast/"):
+            return await self._proxy_cast(request)
         if base in ("/", "/index.html"):
             body = PAGE.encode("utf-8")
             headers = Headers()
@@ -954,7 +1117,8 @@ class ReverseServer:
         # 发送屏幕尺寸
         try:
             w, h = self._capturer.screen_size() if self._capturer else (1920, 1080)
-            await websocket.send(json.dumps({"type": "size", "w": w, "h": h}))
+            async with self._ws_lock(websocket):
+                await websocket.send(json.dumps({"type": "size", "w": w, "h": h}))
         except Exception:  # noqa: BLE001
             pass
         sender = asyncio.create_task(self._send_loop(websocket))
@@ -982,6 +1146,7 @@ class ReverseServer:
             self._tun_bps_ew.pop(websocket, None)
             self._tun_sent.pop(websocket, None)
             self._tun_pending.pop(websocket, None)
+            self._ws_locks.pop(websocket, None)
             self._recalc_width()
             if self._frame_wake is not None:
                 self._frame_wake.set()
@@ -1130,7 +1295,10 @@ class ReverseServer:
                         t_send = time.time()
                         # 低带宽档发送带超时：发不出去就丢掉这一包（下一包是最新的），避免阻塞输入
                         try:
-                            await asyncio.wait_for(websocket.send(payload), timeout=2.0)
+                            # 与「投屏」RPC 的响应共用一把发送锁，避免 websockets 17 并发 send 报错
+                            lock = self._ws_lock(websocket)
+                            async with lock:
+                                await asyncio.wait_for(websocket.send(payload), timeout=2.0)
                         except asyncio.TimeoutError:
                             if self._send_backlog(websocket) > 256 * 1024:
                                 try:
@@ -1161,7 +1329,9 @@ class ReverseServer:
                 else:
                     frame = await loop.run_in_executor(None, self._capture_jpeg)
                     if frame:
-                        await websocket.send(frame)
+                        lock = self._ws_lock(websocket)
+                        async with lock:
+                            await websocket.send(frame)
                         if self.on_frame_bytes:
                             try:
                                 self.on_frame_bytes(len(frame))
@@ -1510,6 +1680,15 @@ class ReverseServer:
         except Exception:  # noqa: BLE001
             return
         t = msg.get("type")
+        if t == "cast_req":
+            # 「电视投屏」iframe 的 POST 等带请求体操作：经同一条 WS 转发给本机 CastServer
+            if ws is not None:
+                try:
+                    loop = self._loop or asyncio.get_event_loop()
+                    loop.create_task(self._cast_rpc(ws, msg))
+                except Exception:  # noqa: BLE001
+                    pass
+            return
         if t == "viewport":
             self._on_viewport(ws, msg)
             return

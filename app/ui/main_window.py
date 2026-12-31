@@ -24,6 +24,7 @@ from PyQt5.QtWidgets import (
 from ..core import config
 from ..core.adb import Adb
 from ..core.scrcpy_runner import ScrcpyRunner
+from .page_cast import CastPage
 from .page_reverse import ReversePage
 from .page_scrcpy import ScrcpyPage
 from .styles import QSS
@@ -72,7 +73,7 @@ class MainWindow(QMainWindow):
         self.nav_group = QButtonGroup(self)
         self.nav_group.setExclusive(True)
         self.nav_buttons: Dict[str, QPushButton] = {}
-        nav_items = [("scrcpy", "电脑控制手机"), ("reverse", "手机控制电脑")]
+        nav_items = [("scrcpy", "电脑控制手机"), ("reverse", "手机控制电脑"), ("cast", "电视投屏")]
         for key, text in nav_items:
             b = QPushButton(text)
             b.setObjectName("NavBtn")
@@ -99,6 +100,9 @@ class MainWindow(QMainWindow):
         self.page_reverse = ReversePage()
         self.stack.addWidget(self.page_reverse)
 
+        self.page_cast = CastPage()
+        self.stack.addWidget(self.page_cast)
+
         root.addWidget(self.stack, 1)
         self.setCentralWidget(root_widget)
 
@@ -112,6 +116,7 @@ class MainWindow(QMainWindow):
 
         self.nav_buttons["scrcpy"].clicked.connect(lambda: self._switch(0))
         self.nav_buttons["reverse"].clicked.connect(lambda: self._switch(1))
+        self.nav_buttons["cast"].clicked.connect(lambda: self._switch(2))
 
     def _switch(self, index: int):
         self.stack.setCurrentIndex(index)
@@ -135,6 +140,10 @@ class MainWindow(QMainWindow):
             pass
         try:
             self.page_reverse.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.page_cast.shutdown()
         except Exception:  # noqa: BLE001
             pass
         super().closeEvent(event)
